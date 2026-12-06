@@ -308,20 +308,42 @@ function renderFeedList() {
       <p>Add a happening, plug in the town's calendar under <a href="#" onclick="go('sources');return false">Sources</a>, or <a href="#" onclick="go('people');return false">follow</a> friends who live nearby.</p></div>`;
     return;
   }
-  const multi = state.towns.length > 1 && !state.townFilter;
-  let html = '', lastDay = '';
-  for (const ev of state.events) {
-    const startDay = ev.startsAt < Date.now() ? Date.now() : ev.startsAt;   // in progress → today
-    const k = dayKey(startDay, ev.townTz);
-    if (k !== lastDay) {
-      const h = fmtDayHead(startDay, ev.townTz);
-      html += `<div class="day"><h3>${esc(h.label)}</h3>${h.rel ? `<span class="rel">${h.rel}</span>` : ''}</div>`;
-      lastDay = k;
+  // One town (or a town chip picked): a single list grouped by day.
+  // All towns: a section per town, each with its next few events grouped by
+  // day and a "See all" button that switches to that town's chip.
+  const grouped = state.towns.length > 1 && !state.townFilter;
+  let html = '';
+  if (!grouped) html = dayGroups(state.events);
+  else {
+    for (const t of state.towns) {
+      const evs = state.events.filter(ev => ev.townId === t.id);
+      const more = evs.length - TOWN_PREVIEW;
+      html += `<section class="town-group">
+        <div class="town-head"><h2>${esc(t.label)}</h2><span class="muted">${evs.length ? `${evs.length} coming up` : 'Nothing coming up'}</span></div>
+        ${evs.length ? dayGroups(evs.slice(0, TOWN_PREVIEW)) : '<p class="muted town-empty">Nothing on the calendar here yet.</p>'}
+        ${more > 0 ? `<button class="btn small town-more" type="button" data-town="${esc(t.id)}">See all ${evs.length} in ${esc(t.name)}</button>` : ''}
+      </section>`;
     }
-    html += eventCard(ev, multi, fmtDayHead(startDay, ev.townTz).today);
   }
   el.innerHTML = html;
   el.onclick = onFeedClick;
+}
+
+const TOWN_PREVIEW = 5;   // events shown per town in the All-towns view
+
+function dayGroups(events) {
+  let html = '', lastDay = '';
+  for (const ev of events) {
+    const startDay = ev.startsAt < Date.now() ? Date.now() : ev.startsAt;   // in progress → today
+    const k = dayKey(startDay, ev.townTz);
+    const h = fmtDayHead(startDay, ev.townTz);
+    if (k !== lastDay) {
+      html += `<div class="day"><h3>${esc(h.label)}</h3>${h.rel ? `<span class="rel">${h.rel}</span>` : ''}</div>`;
+      lastDay = k;
+    }
+    html += eventCard(ev, false, h.today);
+  }
+  return html;
 }
 
 function eventCard(ev, showTown, today) {
@@ -351,6 +373,11 @@ function eventCard(ev, showTown, today) {
 }
 
 async function onFeedClick(e) {
+  const more = e.target.closest('.town-more');
+  if (more) {
+    state.townFilter = more.dataset.town; store.set('lastTown', state.townFilter);
+    return renderFeed().then(() => window.scrollTo({ top: 0 }));
+  }
   const btn = e.target.closest('[data-act]'); if (!btn) return;
   const card = btn.closest('.event'); const ev = state.events.find(x => x.id === card.dataset.id); if (!ev) return;
   const act = btn.dataset.act;
