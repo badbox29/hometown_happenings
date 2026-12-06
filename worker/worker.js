@@ -38,6 +38,7 @@ const MAX_SOURCE_BYTES      = 3 * 1024 * 1024;
 const MAX_BODY_BYTES        = 64 * 1024;
 const IMPORT_HORIZON_DAYS   = 365;
 const MAX_IMPORT_EVENTS     = 500;
+const MAX_HTML_PAGES        = 6;                  // pages followed on a paginated event list
 const PRUNE_AFTER_DAYS      = 60;                 // events that ended this long ago are deleted
 
 const LIMITS = {                                  // [count, window seconds]
@@ -106,6 +107,10 @@ async function ensureSchema(env) {
 // ── Small helpers ─────────────────────────────────────────────────────────
 
 const now = () => Date.now();
+// When an event counts as over: its end time; with no end time, 1 hour after
+// a timed start or the end of the day for all-day events. Keep in step with
+// effectiveEnd() in js/app.js and the CASE expression in the feed queries.
+const effectiveEnd = e => e.endsAt || e.startsAt + (e.allDay ? 86400e3 : 3600e3);
 const HANDLE_RE = /^[a-z0-9_]{3,24}$/;
 
 function json(body, status = 200, headers = {}) {
@@ -547,12 +552,12 @@ async function handleEvents(request, env, path, url, me) {
   // ?town=<id> narrows to one town; ?from/?to are ms (default: now-6h → +60 days).
   if (path === '/feed' && m === 'GET') {
     const town = url.searchParams.get('town') || '';
-    const from = Number(url.searchParams.get('from')) || now() - 6 * 3600e3;
+    const from = Number(url.searchParams.get('from')) || now();   // drop events once they've ended
     const to   = Number(url.searchParams.get('to'))   || now() + 60 * 86400e3;
     const { results } = await env.DB.prepare(`${EVENT_SELECT}
       WHERE e.town_id IN (SELECT town_id FROM user_towns WHERE user_id = ?1)
         AND (?2 = '' OR e.town_id = ?2)
-        AND COALESCE(e.ends_at, e.starts_at) >= ?3 AND e.starts_at < ?4
+        AND (CASE WHEN e.ends_at IS NOT NULL THEN e.ends_at WHEN e.all_day = 1 THEN e.starts_at + 86400000 ELSE e.starts_at + 3600000 END) >= ?3 AND e.starts_at < ?4
         AND (
           e.user_id = ?1
           OR (e.visibility = 'public' AND e.hidden = 0
@@ -585,8 +590,8 @@ async function handleEvents(request, env, path, url, me) {
 
   if (path === '/me/events' && m === 'GET') {
     const { results } = await env.DB.prepare(`${EVENT_SELECT}
-      WHERE e.user_id = ?1 AND e.source_id IS NULL AND COALESCE(e.ends_at, e.starts_at) >= ?2
-      ORDER BY e.starts_at LIMIT 500`).bind(me.id, now() - 86400e3).all();
+      WHERE e.user_id = ?1 AND e.source_id IS NULL AND (CASE WHEN e.ends_at IS NOT NULL THEN e.ends_at WHEN e.all_day = 1 THEN e.starts_at + 86400000 ELSE e.starts_at + 3600000 END) >= ?2
+      ORDER BY e.starts_at LIMIT 500`).bind(me.id, now()).all();
     return { events: results.map(e => eventOut(e, me)) };
   }
 
@@ -993,9 +998,14 @@ function parseHtml(text, baseUrl, tz) {
   }
   if (out.length) return out;
 
-  // Microdata: <div itemscope itemtype="https://schema.org/Event"> … itemprop="startDate" content="…"
-  const evType = /^<[^>]+itemtype=["']https?:\/\/schema\.org\/\w*Event["']/i;
-  const chunks = text.split(/(?=<[^>]+itemtype=["']https?:\/\/schema\.org\/\w*Event["'])/i).filter(c => evType.test(c));
+  // Microdata: schema.org or the older data-vocabulary.org Event. Some sites
+  // (e.g. Granicus govAccess city calendars) put one itemscope around a whole
+  // list, so split at each item boundary (<li>/<article>) as well as at each
+  // Event itemtype, and keep the chunks that carry a startDate.
+  const EVENT_TYPE = `<[^>]+itemtype=["']https?:\/\/(?:www\.)?(?:schema|data-vocabulary)\.org\/\w*Event["']`;
+  const chunks = text.split(new RegExp(`(?=<(?:li|article)\\b|${EVENT_TYPE})`, 'i'))
+    .filter(c => /itemprop=["']startDate["']/i.test(c));
+  const seen = new Set();
   for (const c of chunks) {
     const chunk = c.slice(0, 8000);
     const prop = p => {
@@ -1006,13 +1016,32 @@ function parseHtml(text, baseUrl, tz) {
       return b ? stripTags(b[2]) : '';
     };
     const start = parseIsoLocal(prop('startDate'), tz);
-    const title = prop('name');
+    const title = prop('name') || prop('summary');
     if (!start || !title) continue;
     const end = parseIsoLocal(prop('endDate'), tz);
-    out.push({ title, description: prop('description'), location: prop('location'), url: null,
-      startsAt: start.t, endsAt: end && end.t > start.t ? end.t : null, allDay: start.allDay, externalId: null });
+    const href = (chunk.match(/itemprop=["']url["'][^>]*href=["']([^"']+)["']/i) || chunk.match(/href=["']([^"']+)["'][^>]*itemprop=["']url["']/i) || [])[1];
+    let url = null; try { url = href ? new URL(decodeEntities(href), baseUrl).toString() : null; } catch {}
+    const desc = prop('description') || stripTags((chunk.match(/<(p|div)[^>]*class=["'][^"']*desc[^"']*["'][^>]*>([\s\S]*?)<\/\1>/i) || [])[2] || '');
+    const key = `${start.t}|${title}|${url}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ title, description: desc, location: prop('location'), url,
+      startsAt: start.t, endsAt: end && end.t > start.t ? end.t : null, allDay: start.allDay, externalId: url });
   }
   return out;
+}
+
+// "Next page" link on a paginated event list (rel=next, aria-label="Next page",
+// or a link reading "Next"). Same host only.
+function nextPageUrl(text, baseUrl) {
+  const m = text.match(/<a\b[^>]*(?:rel=["']next["']|aria-label=["']Next page["'])[^>]*>/i) ||
+            text.match(/<a\b[^>]*class=["'][^"']*\b(?:next|pg-next-button)\b[^"']*["'][^>]*>/i);
+  const href = m && (m[0].match(/href=["']([^"'#][^"']*)["']/i) || [])[1];
+  if (!href || /^javascript:/i.test(href)) return null;
+  try {
+    const u = new URL(decodeEntities(href), baseUrl);
+    return u.host === new URL(baseUrl).host && u.toString() !== baseUrl ? u.toString() : null;
+  } catch { return null; }
 }
 
 // Feeds a page advertises: <link rel="alternate" type="text/calendar|application/rss+xml">
@@ -1048,15 +1077,15 @@ function detectKind(text, contentType) {
 
 // Normalise, keep upcoming, drop junk. Returns { events, total, past }.
 function usefulEvents(raw) {
-  const t0 = now() - 86400e3, t1 = now() + IMPORT_HORIZON_DAYS * 86400e3;
+  const t0 = now(), t1 = now() + IMPORT_HORIZON_DAYS * 86400e3;
   const clean = raw.map(e => ({
     ...e,
     title: clip(e.title, LEN.title), description: clip(e.description, LEN.description),
     location: clip(e.location, LEN.location), url: e.url ? cleanUrl(e.url) : null,
   })).filter(e => e.title && Number.isFinite(e.startsAt));
-  const upcoming = clean.filter(e => (e.endsAt || e.startsAt) >= t0 && e.startsAt <= t1)
+  const upcoming = clean.filter(e => effectiveEnd(e) >= t0 && e.startsAt <= t1)
     .sort((a, b) => a.startsAt - b.startsAt).slice(0, MAX_IMPORT_EVENTS);
-  return { events: upcoming, total: clean.length, past: clean.filter(e => (e.endsAt || e.startsAt) < t0).length };
+  return { events: upcoming, total: clean.length, past: clean.filter(e => effectiveEnd(e) < t0).length };
 }
 
 /**
@@ -1079,6 +1108,25 @@ async function checkSource(rawUrl, tz, depth = 0) {
   try {
     raw = kind === 'ical' ? parseIcal(got.text, tz) : kind === 'rss' ? parseFeed(got.text, tz) : parseHtml(got.text, got.finalUrl, tz);
   } catch (e) { console.error('[source] parse', e); }
+
+  // Paginated event lists: follow "Next page" a few times while pages keep
+  // producing new events.
+  if (kind === 'html' && raw.length) {
+    let pageText = got.text, pageUrl = got.finalUrl;
+    const seenPages = new Set([url, pageUrl]);
+    for (let i = 0; i < MAX_HTML_PAGES - 1 && raw.length < MAX_IMPORT_EVENTS; i++) {
+      const next = nextPageUrl(pageText, pageUrl);
+      if (!next || seenPages.has(next)) break;
+      seenPages.add(next);
+      let more;
+      try { more = await fetchText(next); } catch { break; }
+      const evs = parseHtml(more.text, more.finalUrl, tz);
+      const before = raw.length;
+      for (const e of evs) if (!raw.some(r => r.startsAt === e.startsAt && r.title === e.title && r.url === e.url)) raw.push(e);
+      if (raw.length === before) break;
+      pageText = more.text; pageUrl = more.finalUrl;
+    }
+  }
   const { events, total, past } = usefulEvents(raw);
 
   if (!events.length && kind === 'html' && depth === 0) {
