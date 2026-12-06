@@ -1,0 +1,1276 @@
+/**
+ * Hometown Happenings — Cloudflare Worker
+ *
+ * API for the static frontend. Same deployment model as Rounds: paste this
+ * file into a Worker in the Cloudflare dashboard, bind a D1 database, set a
+ * couple of variables. No build step, no wrangler, no SQL to run: the Worker
+ * creates its tables on the first request.
+ *
+ * Bindings:
+ *   DB                 — D1 database (empty; tables are created automatically)
+ *
+ * Environment variables (Settings → Variables):
+ *   ALLOWED_ORIGINS    — Comma-separated origins, e.g. https://badbox29.github.io
+ *   GOOGLE_CLIENT_ID   — Google OAuth client ID (only for Google sign-in)
+ *   ADMIN_HANDLES      — Comma-separated handles that can moderate reports
+ *
+ * Cron trigger (recommended): "0 * * * *" refreshes sources whose
+ * last check is older than SOURCE_REFRESH_HOURS and prunes old data.
+ *
+ * Accounts (same idea as Rounds, minus the end-to-end encryption, because
+ * events here are meant to be seen by followers):
+ *   token  — the Worker mints a random 128-bit account token and stores only
+ *            its SHA-256. The token signs you in on other devices.
+ *   google — Google ID token verified (RS256) once per sign-in.
+ * Either way the device gets a random session token (stored hashed) and sends
+ * it as `Authorization: Bearer …`.
+ */
+
+const APP_VERSION           = '0.1.0';
+const SESSION_TOUCH_MS      = 60 * 60 * 1000;     // update last_seen at most hourly
+const REPORT_HIDE_THRESHOLD = 3;                  // distinct reporters before auto-hide
+const SOURCE_REFRESH_HOURS  = 12;
+const SOURCES_PER_CRON      = 15;
+const SOURCE_FAIL_PAUSE     = 10;                 // consecutive failures before pausing
+const FETCH_TIMEOUT_MS      = 10_000;
+const MAX_SOURCE_BYTES      = 3 * 1024 * 1024;
+const MAX_BODY_BYTES        = 64 * 1024;
+const IMPORT_HORIZON_DAYS   = 365;
+const MAX_IMPORT_EVENTS     = 500;
+const PRUNE_AFTER_DAYS      = 60;                 // events that ended this long ago are deleted
+
+const LIMITS = {                                  // [count, window seconds]
+  auth:    [30, 3600],    // per IP
+  search:  [120, 60],     // per user
+  write:   [120, 3600],   // events, towns, follows — per user
+  source:  [20, 3600],    // source checks/adds/refreshes — per user
+  report:  [30, 3600],    // per user
+};
+
+const LEN = { title: 200, description: 4000, location: 300, url: 1000, displayName: 50, label: 100, note: 500 };
+
+// ── Database setup ────────────────────────────────────────────────────────
+// The Worker creates its own tables: no SQL to paste, no wrangler. The first
+// request after a deploy runs these (all IF NOT EXISTS, so it's harmless to
+// repeat) and records SCHEMA_VERSION in the meta table. To change the schema
+// later, add statements here and bump SCHEMA_VERSION.
+
+const SCHEMA_VERSION = '1';
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS users ( id TEXT PRIMARY KEY, handle TEXT NOT NULL UNIQUE COLLATE NOCASE, display_name TEXT NOT NULL, google_sub TEXT UNIQUE, token_hash TEXT UNIQUE, created_at INTEGER NOT NULL )`,
+  `CREATE TABLE IF NOT EXISTS sessions ( token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL )`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
+  `CREATE TABLE IF NOT EXISTS towns ( id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, region TEXT NOT NULL, country TEXT NOT NULL DEFAULT 'US', timezone TEXT, created_by TEXT REFERENCES users(id) ON DELETE SET NULL, created_at INTEGER NOT NULL )`,
+  `CREATE INDEX IF NOT EXISTS idx_towns_name ON towns(name COLLATE NOCASE)`,
+  `CREATE TABLE IF NOT EXISTS user_towns ( user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, town_id TEXT NOT NULL REFERENCES towns(id) ON DELETE CASCADE, added_at INTEGER NOT NULL, PRIMARY KEY (user_id, town_id) )`,
+  `CREATE TABLE IF NOT EXISTS follows ( follower_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, followee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, PRIMARY KEY (follower_id, followee_id), CHECK (follower_id <> followee_id) )`,
+  `CREATE INDEX IF NOT EXISTS idx_follows_followee ON follows(followee_id)`,
+  `CREATE TABLE IF NOT EXISTS sources ( id TEXT PRIMARY KEY, town_id TEXT NOT NULL REFERENCES towns(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, url TEXT NOT NULL, kind TEXT NOT NULL, label TEXT, status TEXT NOT NULL DEFAULT 'ok', last_checked_at INTEGER, last_ok_at INTEGER, last_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, fail_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, UNIQUE (user_id, town_id, url) )`,
+  `CREATE INDEX IF NOT EXISTS idx_sources_due ON sources(status, last_checked_at)`,
+  `CREATE TABLE IF NOT EXISTS events ( id TEXT PRIMARY KEY, town_id TEXT NOT NULL REFERENCES towns(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, source_id TEXT REFERENCES sources(id) ON DELETE CASCADE, external_id TEXT, title TEXT NOT NULL, description TEXT, location TEXT, url TEXT, starts_at INTEGER NOT NULL, ends_at INTEGER, all_day INTEGER NOT NULL DEFAULT 0, visibility TEXT NOT NULL DEFAULT 'public', hidden INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (source_id, external_id) )`,
+  `CREATE INDEX IF NOT EXISTS idx_events_town_start ON events(town_id, starts_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id, starts_at)`,
+  `CREATE TABLE IF NOT EXISTS reports ( id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE, reporter_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, reason TEXT NOT NULL, note TEXT, status TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL, UNIQUE (event_id, reporter_id) )`,
+  `CREATE INDEX IF NOT EXISTS idx_reports_open ON reports(status, created_at)`,
+  `CREATE TABLE IF NOT EXISTS blocks ( blocker_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, blocked_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, PRIMARY KEY (blocker_id, blocked_id) )`,
+  `CREATE TABLE IF NOT EXISTS rate_limits ( key TEXT PRIMARY KEY, window_start INTEGER NOT NULL, count INTEGER NOT NULL )`,
+  `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+];
+
+let schemaReady = false;   // per isolate
+async function ensureSchema(env) {
+  if (schemaReady) return;
+  try {
+    const row = await env.DB.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).first();
+    if (row?.value === SCHEMA_VERSION) { schemaReady = true; return; }
+  } catch { /* meta table doesn't exist yet */ }
+  await env.DB.batch([
+    ...SCHEMA.map(s => env.DB.prepare(s)),
+    env.DB.prepare(`INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(SCHEMA_VERSION),
+  ]);
+  schemaReady = true;
+  console.log('[setup] database tables ready, schema', SCHEMA_VERSION);
+}
+
+// ── Small helpers ─────────────────────────────────────────────────────────
+
+const now = () => Date.now();
+const HANDLE_RE = /^[a-z0-9_]{3,24}$/;
+
+function json(body, status = 200, headers = {}) {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
+}
+
+class HttpError extends Error {
+  constructor(status, message, extra = {}) { super(message); this.status = status; this.extra = extra; }
+}
+const fail = (status, message, extra) => { throw new HttpError(status, message, extra); };
+
+function newId(bytes = 12) {
+  const b = crypto.getRandomValues(new Uint8Array(bytes));
+  return btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function sha256(text) {
+  const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(h)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+
+function clip(v, max) {
+  if (v === undefined || v === null) return null;
+  const s = String(v).trim();
+  return s ? s.slice(0, max) : null;
+}
+
+function cleanUrl(v) {
+  const s = clip(v, LEN.url);
+  if (!s) return null;
+  try { const u = new URL(s); return /^https?:$/.test(u.protocol) ? u.toString() : null; } catch { return null; }
+}
+
+async function readJson(request) {
+  const text = await request.text();
+  if (text.length > MAX_BODY_BYTES) fail(413, 'Request too large');
+  if (!text) return {};
+  try { return JSON.parse(text); } catch { fail(400, 'Invalid JSON'); }
+}
+
+function slugify(...parts) {
+  return parts.map(p => String(p || '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '')
+    .replace(/^(st\.?|saint)\s/, 'saint ').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')).filter(Boolean).join('-');
+}
+
+// ── CORS ──────────────────────────────────────────────────────────────────
+
+function corsHeaders(request, env) {
+  const origin  = request.headers.get('Origin') || '';
+  const allowed = (env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
+  if (!allowed.includes(origin)) return null;
+  return {
+    'Access-Control-Allow-Origin':   origin,
+    'Access-Control-Allow-Methods':  'GET, POST, PATCH, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers':  'Content-Type, Authorization',
+    'Access-Control-Expose-Headers': 'Retry-After',
+    'Access-Control-Max-Age':        '86400',
+    'Vary': 'Origin',
+    'Cache-Control': 'no-store',
+  };
+}
+
+// ── Rate limiting (fixed window, D1) ──────────────────────────────────────
+
+async function rateLimit(env, bucket, who) {
+  const [limit, win] = LIMITS[bucket];
+  const t     = Math.floor(now() / 1000);
+  const start = t - (t % win);
+  const row = await env.DB.prepare(
+    `INSERT INTO rate_limits (key, window_start, count) VALUES (?1, ?2, 1)
+     ON CONFLICT(key) DO UPDATE SET
+       count = CASE WHEN rate_limits.window_start = excluded.window_start THEN rate_limits.count + 1 ELSE 1 END,
+       window_start = excluded.window_start
+     RETURNING count`).bind(`${bucket}:${who}`, start).first();
+  if (row && row.count > limit) {
+    const retryAfter = Math.max(1, start + win - t);
+    fail(429, 'Too many requests. Try again later.', { retryAfter });
+  }
+}
+
+// ── Sessions ──────────────────────────────────────────────────────────────
+
+function adminHandles(env) {
+  return (env.ADMIN_HANDLES || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+}
+
+function publicUser(u, env) {
+  if (!u) return null;
+  const out = { id: u.id, handle: u.handle, displayName: u.display_name };
+  if (env) out.isAdmin = adminHandles(env).includes(String(u.handle).toLowerCase());
+  return out;
+}
+
+async function createSession(env, userId) {
+  const token = newId(32);
+  const t = now();
+  await env.DB.prepare('INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?3)')
+    .bind(await sha256('session:' + token), userId, t).run();
+  return token;
+}
+
+async function currentUser(request, env, required = true) {
+  const auth  = request.headers.get('Authorization') || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (!token) { if (required) fail(401, 'Sign in required'); return null; }
+  const hash = await sha256('session:' + token);
+  const row  = await env.DB.prepare(
+    `SELECT u.*, s.last_seen_at AS s_seen FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1`)
+    .bind(hash).first();
+  if (!row) { if (required) fail(401, 'Session expired. Sign in again.'); return null; }
+  if (now() - row.s_seen > SESSION_TOUCH_MS) {
+    await env.DB.prepare('UPDATE sessions SET last_seen_at = ?2 WHERE token_hash = ?1').bind(hash, now()).run();
+  }
+  row.sessionHash = hash;
+  row.isAdmin = adminHandles(env).includes(row.handle.toLowerCase());
+  return row;
+}
+
+async function userByHandle(env, handle) {
+  const u = await env.DB.prepare('SELECT * FROM users WHERE handle = ?1').bind(String(handle || '').replace(/^@/, '')).first();
+  if (!u) fail(404, 'No such user');
+  return u;
+}
+
+function validateNewProfile(body) {
+  const handle = String(body.handle || '').trim().replace(/^@/, '').toLowerCase();
+  if (!HANDLE_RE.test(handle)) fail(400, 'Handle must be 3–24 letters, numbers or underscores');
+  const displayName = clip(body.displayName, LEN.displayName) || handle;
+  return { handle, displayName };
+}
+
+async function insertUser(env, fields) {
+  const id = newId();
+  try {
+    await env.DB.prepare(
+      'INSERT INTO users (id, handle, display_name, google_sub, token_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)')
+      .bind(id, fields.handle, fields.displayName, fields.googleSub || null, fields.tokenHash || null, now()).run();
+  } catch (e) {
+    if (/UNIQUE/i.test(String(e))) fail(409, 'That handle is taken');
+    throw e;
+  }
+  return env.DB.prepare('SELECT * FROM users WHERE id = ?1').bind(id).first();
+}
+
+// ── Google ID tokens (RS256), as in Rounds ────────────────────────────────
+
+async function verifyGoogleJWT(idToken, clientId) {
+  if (!clientId || typeof idToken !== 'string') return null;
+  try {
+    const parts = idToken.split('.');
+    if (parts.length !== 3) return null;
+    const dec     = s => JSON.parse(atob(s.replace(/-/g, '+').replace(/_/g, '/')));
+    const header  = dec(parts[0]);
+    const payload = dec(parts[1]);
+    if (payload.exp < Math.floor(now() / 1000)) return null;
+    if (payload.aud !== clientId) return null;
+    if (!['accounts.google.com', 'https://accounts.google.com'].includes(payload.iss)) return null;
+    if (!payload.sub) return null;
+    const jwksRes = await fetch('https://www.googleapis.com/oauth2/v3/certs', { cf: { cacheTtl: 3600 } });
+    if (!jwksRes.ok) return null;
+    const jwk = (await jwksRes.json()).keys?.find(k => k.kid === header.kid);
+    if (!jwk) return null;
+    const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+    const sig = Uint8Array.from(atob(parts[2].replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+    const ok  = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, sig, new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+    return ok ? { sub: String(payload.sub), name: payload.name || null, email: payload.email || null } : null;
+  } catch (e) {
+    console.error('[auth] verifyGoogleJWT', e);
+    return null;
+  }
+}
+
+// ── Auth routes ───────────────────────────────────────────────────────────
+
+async function handleAuth(request, env, path, ip) {
+  if (path === '/auth/config' && request.method === 'GET') {
+    return { googleClientId: env.GOOGLE_CLIENT_ID || '', version: APP_VERSION };
+  }
+  if (request.method !== 'POST') fail(405, 'Method not allowed');
+  await rateLimit(env, 'auth', 'ip:' + ip);
+  const body = await readJson(request);
+
+  // New token account: { handle, displayName } → { accountToken, session, user }
+  if (path === '/auth/token/register') {
+    const prof  = validateNewProfile(body);
+    const accountToken = newId(16);
+    const user  = await insertUser(env, { ...prof, tokenHash: await sha256('account:' + accountToken) });
+    return { accountToken, session: await createSession(env, user.id), user: publicUser(user, env) };
+  }
+
+  // Existing token account on a new device: { accountToken }
+  if (path === '/auth/token/signin') {
+    const tok  = String(body.accountToken || '').trim();
+    const user = tok && await env.DB.prepare('SELECT * FROM users WHERE token_hash = ?1').bind(await sha256('account:' + tok)).first();
+    if (!user) fail(401, 'Unknown account token');
+    return { session: await createSession(env, user.id), user: publicUser(user, env) };
+  }
+
+  // Google: { idToken, handle?, displayName? }. A first sign-in without a
+  // handle returns { needsHandle: true, suggested } so the app can ask for one.
+  if (path === '/auth/google') {
+    const g = await verifyGoogleJWT(body.idToken, env.GOOGLE_CLIENT_ID);
+    if (!g) fail(401, 'Google sign-in could not be verified');
+    let user = await env.DB.prepare('SELECT * FROM users WHERE google_sub = ?1').bind(g.sub).first();
+    if (!user) {
+      if (!body.handle) {
+        const suggested = slugify(g.name || (g.email || '').split('@')[0]).replace(/-/g, '_').slice(0, 24);
+        return { needsHandle: true, suggested, displayName: g.name || '' };
+      }
+      user = await insertUser(env, { ...validateNewProfile(body), googleSub: g.sub });
+    }
+    return { session: await createSession(env, user.id), user: publicUser(user, env) };
+  }
+
+  if (path === '/auth/signout') {
+    const me = await currentUser(request, env);
+    await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?1').bind(me.sessionHash).run();
+    return { ok: true };
+  }
+  if (path === '/auth/signout-all') {
+    const me = await currentUser(request, env);
+    await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?1').bind(me.id).run();
+    return { ok: true };
+  }
+  fail(404, 'Not found');
+}
+
+// ── Me / users / following ────────────────────────────────────────────────
+
+async function profileOf(env, u, me) {
+  const [counts, rel] = await Promise.all([
+    env.DB.prepare(
+      `SELECT (SELECT COUNT(*) FROM follows WHERE followee_id = ?1) AS followers,
+              (SELECT COUNT(*) FROM follows WHERE follower_id = ?1) AS following,
+              (SELECT COUNT(*) FROM user_towns WHERE user_id = ?1) AS towns`).bind(u.id).first(),
+    me ? env.DB.prepare(
+      `SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id = ?1 AND followee_id = ?2) AS following,
+              EXISTS(SELECT 1 FROM follows WHERE follower_id = ?2 AND followee_id = ?1) AS followsYou,
+              EXISTS(SELECT 1 FROM blocks  WHERE blocker_id  = ?1 AND blocked_id  = ?2) AS blocked`).bind(me.id, u.id).first() : null,
+  ]);
+  return {
+    ...publicUser(u), followers: counts.followers, following: counts.following, towns: counts.towns,
+    ...(rel ? { isFollowing: !!rel.following, followsYou: !!rel.followsYou, isBlocked: !!rel.blocked, isMe: me.id === u.id } : {}),
+  };
+}
+
+async function handleUsers(request, env, path, url, me) {
+  const m = request.method;
+
+  if (path === '/me' && m === 'GET') return { user: { ...(await profileOf(env, me, me)), isAdmin: me.isAdmin } };
+  if (path === '/me' && m === 'PATCH') {
+    const body = await readJson(request);
+    const dn = clip(body.displayName, LEN.displayName);
+    if (!dn) fail(400, 'Display name required');
+    await env.DB.prepare('UPDATE users SET display_name = ?2 WHERE id = ?1').bind(me.id, dn).run();
+    return { ok: true };
+  }
+  if (path === '/me' && m === 'DELETE') {
+    // ON DELETE CASCADE removes sessions, towns list, follows, sources, events, reports.
+    await env.DB.prepare('DELETE FROM users WHERE id = ?1').bind(me.id).run();
+    return { ok: true };
+  }
+  if (path === '/me/following' || path === '/me/followers') {
+    const sql = path.endsWith('following')
+      ? 'SELECT u.* FROM follows f JOIN users u ON u.id = f.followee_id WHERE f.follower_id = ?1 ORDER BY u.handle'
+      : 'SELECT u.* FROM follows f JOIN users u ON u.id = f.follower_id WHERE f.followee_id = ?1 ORDER BY u.handle';
+    const { results } = await env.DB.prepare(sql).bind(me.id).all();
+    return { users: results.map(u => publicUser(u)) };
+  }
+
+  if (path === '/users/search' && m === 'GET') {
+    await rateLimit(env, 'search', me.id);
+    const q = String(url.searchParams.get('q') || '').trim().replace(/^@/, '');
+    if (q.length < 2) return { users: [] };
+    const like = q.replace(/[%_\\]/g, c => '\\' + c) + '%';
+    const { results } = await env.DB.prepare(
+      `SELECT u.*, EXISTS(SELECT 1 FROM follows WHERE follower_id = ?2 AND followee_id = u.id) AS is_following
+       FROM users u
+       WHERE (u.handle LIKE ?1 ESCAPE '\\' OR u.display_name LIKE ?1 ESCAPE '\\' OR u.display_name LIKE '% ' || ?1 ESCAPE '\\')
+         AND u.id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = ?2)
+       ORDER BY (u.handle = ?3) DESC, u.handle LIMIT 20`).bind(like, me.id, q.toLowerCase()).all();
+    return { users: results.map(u => ({ ...publicUser(u), isFollowing: !!u.is_following, isMe: u.id === me.id })) };
+  }
+
+  let r;
+  if ((r = path.match(/^\/users\/([^/]+)$/)) && m === 'GET') {
+    return { user: await profileOf(env, await userByHandle(env, decodeURIComponent(r[1])), me) };
+  }
+  if ((r = path.match(/^\/users\/([^/]+)\/follow$/))) {
+    await rateLimit(env, 'write', me.id);
+    const u = await userByHandle(env, decodeURIComponent(r[1]));
+    if (u.id === me.id) fail(400, "You can't follow yourself");
+    if (m === 'POST') {
+      const blocked = await env.DB.prepare('SELECT 1 FROM blocks WHERE blocker_id = ?1 AND blocked_id = ?2').bind(u.id, me.id).first();
+      if (blocked) fail(403, "You can't follow this user");
+      await env.DB.prepare('INSERT OR IGNORE INTO follows (follower_id, followee_id, created_at) VALUES (?1, ?2, ?3)')
+        .bind(me.id, u.id, now()).run();
+      return { ok: true, following: true };
+    }
+    if (m === 'DELETE') {
+      await env.DB.prepare('DELETE FROM follows WHERE follower_id = ?1 AND followee_id = ?2').bind(me.id, u.id).run();
+      return { ok: true, following: false };
+    }
+  }
+  if ((r = path.match(/^\/users\/([^/]+)\/block$/))) {
+    await rateLimit(env, 'write', me.id);
+    const u = await userByHandle(env, decodeURIComponent(r[1]));
+    if (u.id === me.id) fail(400, "You can't block yourself");
+    if (m === 'POST') {
+      await env.DB.batch([
+        env.DB.prepare('INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?1, ?2, ?3)').bind(me.id, u.id, now()),
+        env.DB.prepare('DELETE FROM follows WHERE (follower_id = ?1 AND followee_id = ?2) OR (follower_id = ?2 AND followee_id = ?1)').bind(me.id, u.id),
+      ]);
+      return { ok: true, blocked: true };
+    }
+    if (m === 'DELETE') {
+      await env.DB.prepare('DELETE FROM blocks WHERE blocker_id = ?1 AND blocked_id = ?2').bind(me.id, u.id).run();
+      return { ok: true, blocked: false };
+    }
+  }
+  return undefined;
+}
+
+// ── Towns ─────────────────────────────────────────────────────────────────
+
+const townOut = t => ({ id: t.id, name: t.name, region: t.region, country: t.country, timezone: t.timezone, label: `${t.name}, ${t.region}` });
+
+function validTimezone(tz) {
+  if (!tz) return null;
+  try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return String(tz).slice(0, 64); } catch { return null; }
+}
+
+async function handleTowns(request, env, path, url, me) {
+  const m = request.method;
+
+  if (path === '/towns/search' && m === 'GET') {
+    await rateLimit(env, 'search', me.id);
+    const q = String(url.searchParams.get('q') || '').trim();
+    if (q.length < 2) return { towns: [] };
+    const [name, region] = q.split(',').map(s => s.trim());
+    const like = name.replace(/[%_\\]/g, c => '\\' + c) + '%';
+    const { results } = await env.DB.prepare(
+      `SELECT t.*, (SELECT COUNT(*) FROM user_towns ut WHERE ut.town_id = t.id) AS members
+       FROM towns t WHERE t.name LIKE ?1 ESCAPE '\\' AND (?2 = '' OR t.region LIKE ?2)
+       ORDER BY members DESC, t.name LIMIT 20`).bind(like, (region || '').toUpperCase()).all();
+    return { towns: results.map(t => ({ ...townOut(t), members: t.members })) };
+  }
+
+  if (path === '/me/towns' && m === 'GET') {
+    const { results } = await env.DB.prepare(
+      `SELECT t.* FROM user_towns ut JOIN towns t ON t.id = ut.town_id WHERE ut.user_id = ?1 ORDER BY t.name`).bind(me.id).all();
+    return { towns: results.map(townOut) };
+  }
+
+  // Add a town to my list. Either { townId } for an existing town, or
+  // { name, region, country?, timezone? } which finds-or-creates the canonical row.
+  if (path === '/me/towns' && m === 'POST') {
+    await rateLimit(env, 'write', me.id);
+    const body = await readJson(request);
+    let town;
+    if (body.townId) {
+      town = await env.DB.prepare('SELECT * FROM towns WHERE id = ?1').bind(String(body.townId)).first();
+      if (!town) fail(404, 'No such town');
+    } else {
+      const name    = clip(body.name, 80);
+      const region  = clip(body.region, 40)?.toUpperCase();
+      const country = (clip(body.country, 2) || 'US').toUpperCase();
+      if (!name || !region) fail(400, 'Town name and state/region are required');
+      const name2 = name.replace(/\s+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+      const slug  = slugify(name, region, country);
+      await env.DB.prepare(
+        `INSERT INTO towns (id, slug, name, region, country, timezone, created_by, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(slug) DO NOTHING`)
+        .bind(newId(), slug, name2, region, country, validTimezone(body.timezone), me.id, now()).run();
+      town = await env.DB.prepare('SELECT * FROM towns WHERE slug = ?1').bind(slug).first();
+      if (!town.timezone && validTimezone(body.timezone)) {
+        await env.DB.prepare('UPDATE towns SET timezone = ?2 WHERE id = ?1').bind(town.id, validTimezone(body.timezone)).run();
+        town.timezone = validTimezone(body.timezone);
+      }
+    }
+    await env.DB.prepare('INSERT OR IGNORE INTO user_towns (user_id, town_id, added_at) VALUES (?1, ?2, ?3)')
+      .bind(me.id, town.id, now()).run();
+    return { town: townOut(town) };
+  }
+
+  let r;
+  if ((r = path.match(/^\/me\/towns\/([^/]+)$/)) && m === 'DELETE') {
+    await env.DB.prepare('DELETE FROM user_towns WHERE user_id = ?1 AND town_id = ?2').bind(me.id, r[1]).run();
+    return { ok: true };
+  }
+  return undefined;
+}
+
+// ── Events & feed ─────────────────────────────────────────────────────────
+
+function eventOut(e, me) {
+  return {
+    id: e.id, townId: e.town_id, townName: e.town_name, townTz: e.town_tz || null, title: e.title, description: e.description,
+    location: e.location, url: e.url, startsAt: e.starts_at, endsAt: e.ends_at, allDay: !!e.all_day,
+    visibility: e.visibility, hidden: !!e.hidden, sourceId: e.source_id, sourceLabel: e.source_label || null,
+    author: { id: e.user_id, handle: e.handle, displayName: e.display_name },
+    mine: !!me && e.user_id === me.id,
+  };
+}
+
+function validateEvent(body, partial = false) {
+  const out = {};
+  if (!partial || 'title' in body) { out.title = clip(body.title, LEN.title); if (!out.title) fail(400, 'Title is required'); }
+  if ('description' in body) out.description = clip(body.description, LEN.description);
+  if ('location' in body)    out.location    = clip(body.location, LEN.location);
+  if ('url' in body)         out.url         = body.url ? cleanUrl(body.url) : null;
+  if (!partial || 'startsAt' in body) {
+    out.starts_at = Number(body.startsAt);
+    if (!Number.isFinite(out.starts_at) || out.starts_at <= 0) fail(400, 'A valid start time is required');
+  }
+  if ('endsAt' in body) {
+    out.ends_at = body.endsAt ? Number(body.endsAt) : null;
+    if (out.ends_at !== null && (!Number.isFinite(out.ends_at) || (out.starts_at && out.ends_at < out.starts_at))) fail(400, 'End must be after start');
+  }
+  if ('allDay' in body)     out.all_day    = body.allDay ? 1 : 0;
+  if ('visibility' in body) out.visibility = body.visibility === 'private' ? 'private' : 'public';
+  return out;
+}
+
+const EVENT_SELECT = `
+  SELECT e.*, u.handle, u.display_name, t.name AS town_name, t.timezone AS town_tz, s.label AS source_label
+  FROM events e JOIN users u ON u.id = e.user_id JOIN towns t ON t.id = e.town_id
+  LEFT JOIN sources s ON s.id = e.source_id`;
+
+async function handleEvents(request, env, path, url, me) {
+  const m = request.method;
+
+  // Feed: events in my towns from me + people I follow (public only), minus blocks.
+  // ?town=<id> narrows to one town; ?from/?to are ms (default: now-6h → +60 days).
+  if (path === '/feed' && m === 'GET') {
+    const town = url.searchParams.get('town') || '';
+    const from = Number(url.searchParams.get('from')) || now() - 6 * 3600e3;
+    const to   = Number(url.searchParams.get('to'))   || now() + 60 * 86400e3;
+    const { results } = await env.DB.prepare(`${EVENT_SELECT}
+      WHERE e.town_id IN (SELECT town_id FROM user_towns WHERE user_id = ?1)
+        AND (?2 = '' OR e.town_id = ?2)
+        AND COALESCE(e.ends_at, e.starts_at) >= ?3 AND e.starts_at < ?4
+        AND (
+          e.user_id = ?1
+          OR (e.visibility = 'public' AND e.hidden = 0
+              AND e.user_id IN (SELECT followee_id FROM follows WHERE follower_id = ?1)
+              AND e.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = ?1))
+        )
+      ORDER BY e.starts_at, e.created_at LIMIT 1000`).bind(me.id, town, from, to).all();
+
+    // Collapse duplicates (same town, title and start, e.g. two friends who
+    // added the same town calendar) into one item that lists everyone.
+    const seen = new Map(), events = [];
+    for (const row of results) {
+      const ev  = eventOut(row, me);
+      const key = `${ev.townId}|${ev.startsAt}|${ev.title.toLowerCase().replace(/\W+/g, '')}`;
+      const hit = seen.get(key);
+      if (hit) {
+        // Prefer my own copy (so edit/delete act on mine); list everyone else.
+        const keep = ev.mine && !hit.mine ? ev : hit, other = keep === ev ? hit : ev;
+        keep.alsoFrom = [...(hit.alsoFrom || []), other.author].filter((a, i, arr) => a.id !== keep.author.id && arr.findIndex(b => b.id === a.id) === i);
+        if (keep === ev) events[events.indexOf(hit)] = ev;
+        seen.set(key, keep);
+        continue;
+      }
+      ev.alsoFrom = [];
+      seen.set(key, ev);
+      events.push(ev);
+    }
+    return { events };
+  }
+
+  if (path === '/me/events' && m === 'GET') {
+    const { results } = await env.DB.prepare(`${EVENT_SELECT}
+      WHERE e.user_id = ?1 AND e.source_id IS NULL AND COALESCE(e.ends_at, e.starts_at) >= ?2
+      ORDER BY e.starts_at LIMIT 500`).bind(me.id, now() - 86400e3).all();
+    return { events: results.map(e => eventOut(e, me)) };
+  }
+
+  if (path === '/events' && m === 'POST') {
+    await rateLimit(env, 'write', me.id);
+    const body = await readJson(request);
+    const townId = String(body.townId || '');
+    const onList = await env.DB.prepare('SELECT 1 FROM user_towns WHERE user_id = ?1 AND town_id = ?2').bind(me.id, townId).first();
+    if (!onList) fail(400, 'Add the town to your list first');
+    const ev = validateEvent(body);
+    const id = newId(), t = now();
+    await env.DB.prepare(
+      `INSERT INTO events (id, town_id, user_id, title, description, location, url, starts_at, ends_at, all_day, visibility, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)`)
+      .bind(id, townId, me.id, ev.title, ev.description ?? null, ev.location ?? null, ev.url ?? null,
+            ev.starts_at, ev.ends_at ?? null, ev.all_day ?? 0, ev.visibility || 'public', t).run();
+    return { event: eventOut(await env.DB.prepare(`${EVENT_SELECT} WHERE e.id = ?1`).bind(id).first(), me) };
+  }
+
+  let r;
+  if ((r = path.match(/^\/events\/([^/]+)$/))) {
+    const e = await env.DB.prepare('SELECT * FROM events WHERE id = ?1').bind(r[1]).first();
+    if (!e) fail(404, 'No such event');
+    if (m === 'PATCH') {
+      if (e.user_id !== me.id) fail(403, 'Only the person who added it can edit it');
+      if (e.source_id) fail(400, 'Imported events update from their source');
+      const ch = validateEvent(await readJson(request), true);
+      const cols = Object.keys(ch);
+      if (!cols.length) return { ok: true };
+      await env.DB.prepare(`UPDATE events SET ${cols.map((c, i) => `${c} = ?${i + 2}`).join(', ')}, updated_at = ?${cols.length + 2} WHERE id = ?1`)
+        .bind(e.id, ...cols.map(c => ch[c]), now()).run();
+      return { event: eventOut(await env.DB.prepare(`${EVENT_SELECT} WHERE e.id = ?1`).bind(e.id).first(), me) };
+    }
+    if (m === 'DELETE') {
+      if (e.user_id !== me.id && !me.isAdmin) fail(403, 'Only the person who added it can delete it');
+      await env.DB.prepare('DELETE FROM events WHERE id = ?1').bind(e.id).run();
+      return { ok: true };
+    }
+  }
+
+  if ((r = path.match(/^\/events\/([^/]+)\/report$/)) && m === 'POST') {
+    await rateLimit(env, 'report', me.id);
+    const e = await env.DB.prepare('SELECT * FROM events WHERE id = ?1').bind(r[1]).first();
+    if (!e) fail(404, 'No such event');
+    if (e.user_id === me.id) fail(400, 'Delete your own event instead');
+    const body   = await readJson(request);
+    const reason = ['spam', 'wrong', 'offensive', 'other'].includes(body.reason) ? body.reason : 'other';
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO reports (id, event_id, reporter_id, reason, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`)
+      .bind(newId(), e.id, me.id, reason, clip(body.note, LEN.note), now()).run();
+    const { n } = await env.DB.prepare(`SELECT COUNT(*) AS n FROM reports WHERE event_id = ?1 AND status = 'open'`).bind(e.id).first();
+    if (n >= REPORT_HIDE_THRESHOLD) await env.DB.prepare('UPDATE events SET hidden = 1 WHERE id = ?1').bind(e.id).run();
+    return { ok: true };
+  }
+  return undefined;
+}
+
+// ── Moderation (ADMIN_HANDLES) ────────────────────────────────────────────
+
+async function handleAdmin(request, env, path, me) {
+  if (!me.isAdmin) fail(403, 'Admins only');
+  if (path === '/admin/reports' && request.method === 'GET') {
+    const { results } = await env.DB.prepare(
+      `SELECT r.id, r.reason, r.note, r.created_at, r.event_id, e.title, e.starts_at, e.hidden,
+              au.handle AS author, ru.handle AS reporter,
+              (SELECT COUNT(*) FROM reports r2 WHERE r2.event_id = r.event_id AND r2.status = 'open') AS total
+       FROM reports r JOIN events e ON e.id = r.event_id JOIN users au ON au.id = e.user_id JOIN users ru ON ru.id = r.reporter_id
+       WHERE r.status = 'open' ORDER BY total DESC, r.created_at LIMIT 200`).all();
+    return { reports: results };
+  }
+  let r;
+  if ((r = path.match(/^\/admin\/events\/([^/]+)$/)) && request.method === 'POST') {
+    const { action } = await readJson(request);           // 'dismiss' | 'hide' | 'delete'
+    const id = r[1];
+    if (action === 'delete')       await env.DB.prepare('DELETE FROM events WHERE id = ?1').bind(id).run();
+    else {
+      await env.DB.prepare('UPDATE events SET hidden = ?2 WHERE id = ?1').bind(id, action === 'hide' ? 1 : 0).run();
+      await env.DB.prepare(`UPDATE reports SET status = 'resolved' WHERE event_id = ?1`).bind(id).run();
+    }
+    return { ok: true };
+  }
+  return undefined;
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// Sources: fetch a URL, figure out what it is, pull events out of it.
+// ══════════════════════════════════════════════════════════════════════════
+
+function assertFetchable(raw) {
+  let u;
+  try { u = new URL(String(raw || '').trim().replace(/^webcal:/i, 'https:')); } catch { fail(400, "That doesn't look like a web address"); }
+  if (!/^https?:$/.test(u.protocol)) fail(400, 'Only http and https addresses are supported');
+  if (u.username || u.password) fail(400, 'Addresses with passwords are not supported');
+  const h = u.hostname.toLowerCase();
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal') ||
+      /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':') || !h.includes('.')) {
+    fail(400, 'Use a public web address (no IP addresses or local hosts)');
+  }
+  if (u.port && !['80', '443'].includes(u.port)) fail(400, 'Only standard ports are supported');
+  u.hash = '';
+  return u.toString();
+}
+
+async function fetchText(url) {
+  const res = await fetch(url, {
+    redirect: 'follow',
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    headers: {
+      'User-Agent': 'HometownHappenings/0.1 (community events calendar; source check)',
+      'Accept': 'text/calendar, application/rss+xml, application/atom+xml, application/xml;q=0.9, text/html;q=0.8, */*;q=0.5',
+    },
+    cf: { cacheTtl: 300 },
+  });
+  if (!res.ok) throw new Error(`The site answered ${res.status} ${res.statusText || ''}`.trim());
+  const len = Number(res.headers.get('Content-Length') || 0);
+  if (len > MAX_SOURCE_BYTES) throw new Error('The page is too large to import');
+  const reader = res.body.getReader();
+  const chunks = []; let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > MAX_SOURCE_BYTES) { await reader.cancel(); throw new Error('The page is too large to import'); }
+    chunks.push(value);
+  }
+  const buf = new Uint8Array(size); let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.length; }
+  return { text: new TextDecoder('utf-8').decode(buf), contentType: (res.headers.get('Content-Type') || '').toLowerCase(), finalUrl: res.url || url };
+}
+
+// ── Text helpers ──────────────────────────────────────────────────────────
+
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ndash: '–', mdash: '—', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', hellip: '…' };
+function decodeEntities(s) {
+  return String(s || '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+    if (e[0] === '#') { const n = e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10); try { return String.fromCodePoint(n); } catch { return m; } }
+    return ENTITIES[e.toLowerCase()] ?? m;
+  });
+}
+function stripTags(s) {
+  return decodeEntities(String(s || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<br\s*\/?>|<\/p>|<\/div>|<\/li>/gi, '\n').replace(/<[^>]+>/g, ' ')).replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
+}
+
+// ── Time zones ────────────────────────────────────────────────────────────
+
+function tzOffsetMs(ms, tz) {
+  const f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const p = Object.fromEntries(f.formatToParts(new Date(ms)).map(x => [x.type, x.value]));
+  return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - Math.floor(ms / 1000) * 1000;
+}
+// Wall-clock time in `tz` → UTC ms. Falls back to UTC for unknown zones.
+function zonedToUtc(y, mo, d, h, mi, s, tz) {
+  const guess = Date.UTC(y, mo - 1, d, h, mi, s);
+  if (!tz) return guess;
+  try {
+    let t = guess - tzOffsetMs(guess, tz);
+    t = guess - tzOffsetMs(t, tz);
+    return t;
+  } catch { return guess; }
+}
+
+// Parse a date string. ISO strings and loose ones ("December 12, 2026 6:00 PM")
+// with no offset are wall-clock time in `tz`; explicit offsets/zones win.
+const US_ZONES = { EST: '-05:00', EDT: '-04:00', CST: '-06:00', CDT: '-05:00', MST: '-07:00', MDT: '-06:00', PST: '-08:00', PDT: '-07:00' };
+function parseIsoLocal(s, tz) {
+  s = String(s || '').trim();
+  if (!s) return null;
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})?$/i);
+  if (m) {
+    const [, y, mo, d, h, mi, sec, off] = m;
+    if (!h) return { t: zonedToUtc(+y, +mo, +d, 0, 0, 0, tz), allDay: true };
+    if (off) return { t: Date.parse(`${y}-${mo}-${d}T${h}:${mi}:${sec || '00'}${off.toUpperCase() === 'Z' ? 'Z' : off.replace(/^([+-]\d{2})(\d{2})$/, '$1:$2')}`), allDay: false };
+    return { t: zonedToUtc(+y, +mo, +d, +h, +mi, +(sec || 0), tz), allDay: false };
+  }
+  let cleaned = s.replace(/(\d)(st|nd|rd|th)\b/g, '$1').replace(/\b(at|@)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+  const zone = cleaned.match(/\b([ECMP][SD]T)\b/);
+  if (zone) cleaned = cleaned.replace(zone[0], US_ZONES[zone[1]]);
+  const hasTime = /\d{1,2}:\d{2}|\b\d{1,2}\s?[ap]\.?m\b/i.test(cleaned);
+  if (zone || /\b(GMT|UTC)\b|[+-]\d{2}:?\d{2}$/.test(cleaned)) {
+    const t = Date.parse(cleaned.replace(/([ap])\.m\./i, '$1m'));
+    return Number.isFinite(t) ? { t, allDay: false } : null;
+  }
+  // No zone: read the parts as if UTC, then reinterpret them in `tz`.
+  const t = Date.parse(cleaned.replace(/([ap])\.m\./i, '$1m') + (hasTime ? '' : ' 00:00') + ' UTC');
+  if (!Number.isFinite(t)) return null;
+  const d = new Date(t);
+  return { t: zonedToUtc(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), 0, tz), allDay: !hasTime };
+}
+
+// ── iCalendar ─────────────────────────────────────────────────────────────
+
+const WINDOWS_TZ = { 'Eastern Standard Time': 'America/New_York', 'Central Standard Time': 'America/Chicago', 'Mountain Standard Time': 'America/Denver', 'Pacific Standard Time': 'America/Los_Angeles', 'US Mountain Standard Time': 'America/Phoenix', 'Alaskan Standard Time': 'America/Anchorage', 'Hawaiian Standard Time': 'Pacific/Honolulu' };
+
+function icalDate(prop, defaultTz) {
+  if (!prop) return null;
+  const v = prop.value.trim();
+  let tz = prop.params.TZID ? prop.params.TZID.replace(/^"|"$/g, '') : defaultTz;
+  tz = WINDOWS_TZ[tz] || tz;
+  let m = v.match(/^(\d{4})(\d{2})(\d{2})$/);
+  if (m) return { t: zonedToUtc(+m[1], +m[2], +m[3], 0, 0, 0, defaultTz), allDay: true, parts: [+m[1], +m[2], +m[3], 0, 0, 0], tz: defaultTz };
+  m = v.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/);
+  if (!m) return null;
+  const parts = m.slice(1, 7).map(Number);
+  if (m[7]) return { t: Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3], parts[4], parts[5]), allDay: false, parts, tz: 'UTC' };
+  return { t: zonedToUtc(...parts, tz), allDay: false, parts, tz };
+}
+
+function icalText(v) {
+  return String(v || '').replace(/\\n/gi, '\n').replace(/\\([,;\\])/g, '$1').trim();
+}
+
+function parseIcal(text, defaultTz) {
+  const lines = text.replace(/\r\n?/g, '\n').replace(/\n[ \t]/g, '').split('\n');
+  const calTz = (lines.find(l => /^X-WR-TIMEZONE[:;]/i.test(l)) || '').split(':').slice(1).join(':').trim();
+  const tz0 = validTimezone(calTz) || defaultTz;
+  const events = []; let cur = null, depth = 0;
+  for (const line of lines) {
+    if (/^BEGIN:VEVENT$/i.test(line)) { cur = {}; depth = 0; continue; }
+    if (!cur) continue;
+    if (/^BEGIN:/i.test(line)) { depth++; continue; }       // skip VALARM etc.
+    if (/^END:VEVENT$/i.test(line)) { events.push(cur); cur = null; continue; }
+    if (/^END:/i.test(line)) { depth--; continue; }
+    if (depth > 0) continue;
+    const idx = line.search(/[:]/);
+    if (idx < 0) continue;
+    const [name, ...paramParts] = line.slice(0, idx).split(';');
+    const params = Object.fromEntries(paramParts.map(p => { const [k, ...v] = p.split('='); return [k.toUpperCase(), v.join('=')]; }));
+    const key = name.toUpperCase();
+    const prop = { value: line.slice(idx + 1), params };
+    if (key === 'EXDATE') (cur.EXDATE ||= []).push(prop); else if (!cur[key]) cur[key] = prop;
+  }
+
+  const out = [];
+  for (const v of events) {
+    if (/^CANCELLED$/i.test(v.STATUS?.value || '')) continue;
+    const start = icalDate(v.DTSTART, tz0);
+    if (!start || !v.SUMMARY) continue;
+    let end = icalDate(v.DTEND, tz0);
+    const duration = end ? end.t - start.t : 0;
+    const base = {
+      title: icalText(v.SUMMARY.value), description: icalText(v.DESCRIPTION?.value), location: icalText(v.LOCATION?.value),
+      url: v.URL?.value?.trim() || null, allDay: start.allDay,
+    };
+    const uid = v.UID?.value?.trim() || '';
+    const recId = v['RECURRENCE-ID'] ? icalDate(v['RECURRENCE-ID'], tz0)?.t : null;
+    const starts = v.RRULE && !recId ? expandRrule(v.RRULE.value, start, v.EXDATE, tz0) : [start.t];
+    for (const s of starts) {
+      out.push({ ...base, startsAt: s, endsAt: duration > 0 ? s + duration : null,
+        externalId: uid ? `${uid}@${starts.length > 1 || recId ? s : ''}` : null });
+    }
+  }
+  return out;
+}
+
+// Expand the common RRULE shapes (DAILY / WEEKLY with BYDAY / MONTHLY by day
+// of month or nth weekday / YEARLY) up to the import horizon. Anything fancier
+// keeps just its first occurrence.
+function expandRrule(rule, start, exdates, tz) {
+  const r = Object.fromEntries(rule.split(';').map(p => p.split('=')).map(([k, v]) => [k.toUpperCase(), v]));
+  const freq = r.FREQ, interval = Math.max(1, +r.INTERVAL || 1);
+  const count = r.COUNT ? +r.COUNT : Infinity;
+  const until = r.UNTIL ? icalDate({ value: r.UNTIL, params: {} }, tz)?.t ?? Infinity : Infinity;
+  const horizon = now() + IMPORT_HORIZON_DAYS * 86400e3;
+  const ex = new Set((exdates || []).flatMap(p => p.value.split(',').map(v => icalDate({ value: v, params: p.params }, tz)?.t)));
+  const [y0, mo0, d0, h, mi, s] = start.parts;
+  const zone = start.tz === 'UTC' ? null : start.tz;
+  const at = (y, mo, d) => start.tz === 'UTC' ? Date.UTC(y, mo - 1, d, h, mi, s) : zonedToUtc(y, mo, d, h, mi, s, zone);
+  const DAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+  const out = []; let n = 0;
+  const push = t => { if (t < start.t) return true; if (t > until || t > horizon || n >= count) return false; n++; if (!ex.has(t)) out.push(t); return out.length < MAX_IMPORT_EVENTS; };
+
+  const civil = (y, mo, d) => { const x = new Date(Date.UTC(y, mo - 1, d)); return [x.getUTCFullYear(), x.getUTCMonth() + 1, x.getUTCDate(), x.getUTCDay()]; };
+  if (freq === 'DAILY') {
+    for (let i = 0; i < 4000; i += interval) { const [y, mo, d] = civil(y0, mo0, d0 + i); if (!push(at(y, mo, d))) break; }
+  } else if (freq === 'WEEKLY') {
+    const byday = (r.BYDAY ? r.BYDAY.split(',') : [DAYS[civil(y0, mo0, d0)[3]]]).map(x => DAYS.indexOf(x.slice(-2))).filter(i => i >= 0).sort();
+    const dow0 = civil(y0, mo0, d0)[3];
+    outer: for (let w = 0; w < 600; w += interval) {
+      for (const dow of byday) { const [y, mo, d] = civil(y0, mo0, d0 - dow0 + w * 7 + dow); if (!push(at(y, mo, d))) break outer; }
+    }
+  } else if (freq === 'MONTHLY') {
+    const nth = r.BYDAY && r.BYDAY.match(/^(-?\d)([A-Z]{2})$/);
+    for (let i = 0; i < 240; i += interval) {
+      const y = y0 + Math.floor((mo0 - 1 + i) / 12), mo = ((mo0 - 1 + i) % 12) + 1;
+      let d = d0;
+      if (nth) {
+        const want = DAYS.indexOf(nth[2]), k = +nth[1];
+        if (k > 0) { const first = civil(y, mo, 1)[3]; d = 1 + ((want - first + 7) % 7) + (k - 1) * 7; }
+        else { const lastD = civil(y, mo + 1, 0)[2], lastDow = civil(y, mo + 1, 0)[3]; d = lastD - ((lastDow - want + 7) % 7) + (k + 1) * 7; }
+      }
+      if (d < 1 || d > civil(y, mo + 1, 0)[2]) continue;
+      if (!push(at(y, mo, d))) break;
+    }
+  } else if (freq === 'YEARLY') {
+    for (let i = 0; i < 50; i += interval) { if (!push(at(y0 + i, mo0, d0))) break; }
+  } else {
+    return [start.t];
+  }
+  return out.length ? out : [start.t];
+}
+
+// ── RSS / Atom ────────────────────────────────────────────────────────────
+// Feeds list posts, not necessarily events. An item only counts when it
+// carries a real event date: a namespaced start field (ev:startdate,
+// xCal:dtstart, CivicPlus calendarEvent:EventDates, Trumba, LiveWhale…), or
+// an "Event date:" line in its text. pubDate alone is not an event date.
+
+function xmlTag(block, names) {
+  for (const n of names) {
+    const re = new RegExp(`<(${n})(\\s[^>]*)?>([\\s\\S]*?)<\\/\\1>`, 'i');
+    const m = block.match(re);
+    if (m) return stripTags(m[3]);
+  }
+  return '';
+}
+function xmlAttr(block, tag, attr) {
+  const m = block.match(new RegExp(`<${tag}\\b[^>]*\\b${attr}=["']([^"']+)["']`, 'i'));
+  return m ? decodeEntities(m[1]) : '';
+}
+
+const START_TAGS = ['ev:startdate', 'xcal:dtstart', 'event:startdate', 'calendarEvent:startDate', 'trumba:start', 'livewhale:starts', 'startDate', 'dtstart', 'g:event_date', 'event:date'];
+const END_TAGS   = ['ev:enddate', 'xcal:dtend', 'event:enddate', 'calendarEvent:endDate', 'trumba:end', 'livewhale:ends', 'endDate', 'dtend'];
+
+function parseLooseDate(text, tz) {
+  if (!text) return null;
+  // Trim trailing prose: "January 7, 2027 10:00 AM. Kids welcome." / ranges "… - 8:00 PM"
+  const head = String(text).split(/\.\s|\s+[-–]\s+|\s*\|\s*|\n/)[0].replace(/\.$/, '');
+  return parseIsoLocal(head, tz) || parseIsoLocal(text, tz);
+}
+
+function parseFeed(text, tz) {
+  const items = text.match(/<(item|entry)\b[\s\S]*?<\/\1>/gi) || [];
+  const out = [];
+  for (const it of items) {
+    const title = xmlTag(it, ['title']);
+    if (!title) continue;
+    const link = xmlTag(it, ['link']) || xmlAttr(it, 'link', 'href');
+    const desc = xmlTag(it, ['description', 'summary', 'content:encoded', 'content']);
+    let startRaw = xmlTag(it, START_TAGS);
+    let endRaw   = xmlTag(it, END_TAGS);
+    let timeRaw  = '';
+    // CivicPlus: <calendarEvent:EventDates>December 12, 2026</…> + <calendarEvent:EventTimes>6:00 PM - 8:00 PM</…>
+    const cpDates = xmlTag(it, ['calendarEvent:EventDates']);
+    if (!startRaw && cpDates) {
+      startRaw = cpDates.split(/\s+-\s+/)[0];
+      timeRaw  = xmlTag(it, ['calendarEvent:EventTimes']);
+    }
+    if (!startRaw) {
+      const m = desc.match(/(?:event\s+)?(?:date|when|starts?)\s*(?:\(s\))?\s*:\s*([^\n|]{6,60})/i);
+      if (m) startRaw = m[1];
+    }
+    if (!startRaw) continue;
+    let start = parseLooseDate(timeRaw ? `${startRaw} ${timeRaw.split(/\s+-\s+/)[0]}` : startRaw, tz);
+    if (!start) continue;
+    let end = endRaw ? parseLooseDate(endRaw, tz) : null;
+    if (!end && timeRaw && timeRaw.includes(' - ')) end = parseLooseDate(`${startRaw} ${timeRaw.split(/\s+-\s+/)[1]}`, tz);
+    out.push({
+      title, description: desc, url: cleanUrl(link),
+      location: xmlTag(it, ['ev:location', 'xcal:location', 'calendarEvent:Location', 'event:location', 'location', 'georss:featurename']),
+      startsAt: start.t, endsAt: end && end.t > start.t ? end.t : null, allDay: start.allDay,
+      externalId: xmlTag(it, ['guid', 'id']) || link || null,
+    });
+  }
+  return out;
+}
+
+// ── HTML: schema.org Event in JSON-LD, then microdata ─────────────────────
+
+function* walkLd(node) {
+  if (Array.isArray(node)) { for (const n of node) yield* walkLd(n); return; }
+  if (!node || typeof node !== 'object') return;
+  const types = [].concat(node['@type'] || []).map(String);
+  if (types.some(t => /Event$/.test(t))) yield node;
+  if (node['@graph']) yield* walkLd(node['@graph']);
+  for (const k of ['itemListElement', 'item', 'subEvent', 'event', 'events']) if (node[k]) yield* walkLd(node[k]);
+}
+
+function ldLocation(loc) {
+  if (!loc) return '';
+  if (typeof loc === 'string') return loc;
+  if (Array.isArray(loc)) return ldLocation(loc[0]);
+  const addr = loc.address;
+  const a = typeof addr === 'string' ? addr : addr ? [addr.streetAddress, addr.addressLocality].filter(Boolean).join(', ') : '';
+  return [loc.name, a].filter(Boolean).join(', ');
+}
+
+function parseHtml(text, baseUrl, tz) {
+  const out = [];
+  for (const m of text.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    let data;
+    try { data = JSON.parse(m[1].trim().replace(/^<!--|-->$/g, '')); } catch { continue; }
+    for (const ev of walkLd(data)) {
+      if (/Cancelled/i.test(String(ev.eventStatus || ''))) continue;
+      const start = parseIsoLocal(ev.startDate, tz);
+      const title = stripTags(ev.name || '');
+      if (!start || !title) continue;
+      const end = ev.endDate ? parseIsoLocal(ev.endDate, tz) : null;
+      let url = null; try { url = ev.url ? new URL(String(ev.url), baseUrl).toString() : null; } catch {}
+      out.push({ title, description: stripTags(ev.description || ''), location: ldLocation(ev.location), url,
+        startsAt: start.t, endsAt: end && end.t > start.t ? end.t : null, allDay: start.allDay,
+        externalId: ev['@id'] || url || null });
+    }
+  }
+  if (out.length) return out;
+
+  // Microdata: <div itemscope itemtype="https://schema.org/Event"> … itemprop="startDate" content="…"
+  const evType = /^<[^>]+itemtype=["']https?:\/\/schema\.org\/\w*Event["']/i;
+  const chunks = text.split(/(?=<[^>]+itemtype=["']https?:\/\/schema\.org\/\w*Event["'])/i).filter(c => evType.test(c));
+  for (const c of chunks) {
+    const chunk = c.slice(0, 8000);
+    const prop = p => {
+      const a = chunk.match(new RegExp(`itemprop=["']${p}["'][^>]*?(?:content|datetime)=["']([^"']+)["']`, 'i')) ||
+                chunk.match(new RegExp(`(?:content|datetime)=["']([^"']+)["'][^>]*?itemprop=["']${p}["']`, 'i'));
+      if (a) return decodeEntities(a[1]);
+      const b = chunk.match(new RegExp(`<(\\w+)[^>]*itemprop=["']${p}["'][^>]*>([\\s\\S]*?)<\\/\\1>`, 'i'));
+      return b ? stripTags(b[2]) : '';
+    };
+    const start = parseIsoLocal(prop('startDate'), tz);
+    const title = prop('name');
+    if (!start || !title) continue;
+    const end = parseIsoLocal(prop('endDate'), tz);
+    out.push({ title, description: prop('description'), location: prop('location'), url: null,
+      startsAt: start.t, endsAt: end && end.t > start.t ? end.t : null, allDay: start.allDay, externalId: null });
+  }
+  return out;
+}
+
+// Feeds a page advertises: <link rel="alternate" type="text/calendar|application/rss+xml">
+// plus obvious .ics / webcal links in the body.
+function discoverFeeds(text, baseUrl) {
+  const found = [];
+  for (const m of text.matchAll(/<link\b[^>]*>/gi)) {
+    const tag = m[0];
+    if (!/rel=["'][^"']*alternate/i.test(tag)) continue;
+    if (!/type=["'](text\/calendar|application\/(rss|atom)\+xml)["']/i.test(tag)) continue;
+    const href = (tag.match(/href=["']([^"']+)["']/i) || [])[1];
+    if (href) found.push(href);
+  }
+  for (const m of text.matchAll(/href=["']((?:webcal:\/\/|https?:\/\/|\/)[^"']+?\.ics(?:\?[^"']*)?)["']/gi)) found.push(m[1]);
+  const out = [];
+  for (const h of found) {
+    try {
+      const u = new URL(decodeEntities(h).replace(/^webcal:/i, 'https:'), baseUrl).toString();
+      if (!out.includes(u)) out.push(u);
+    } catch {}
+  }
+  // Calendars before news feeds.
+  return out.sort((a, b) => (/\.ics|ical|calendar/i.test(b) ? 1 : 0) - (/\.ics|ical|calendar/i.test(a) ? 1 : 0)).slice(0, 3);
+}
+
+function detectKind(text, contentType) {
+  const head = text.slice(0, 2000).trimStart();
+  if (/text\/calendar/.test(contentType) || /^BEGIN:VCALENDAR/i.test(head)) return 'ical';
+  if (/(rss|atom)\+xml/.test(contentType) || /^(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*<(rss|feed|rdf:RDF)\b/i.test(head)) return 'rss';
+  if (/xml/.test(contentType) && /<(rss|feed)\b/i.test(head)) return 'rss';
+  return 'html';
+}
+
+// Normalise, keep upcoming, drop junk. Returns { events, total, past }.
+function usefulEvents(raw) {
+  const t0 = now() - 86400e3, t1 = now() + IMPORT_HORIZON_DAYS * 86400e3;
+  const clean = raw.map(e => ({
+    ...e,
+    title: clip(e.title, LEN.title), description: clip(e.description, LEN.description),
+    location: clip(e.location, LEN.location), url: e.url ? cleanUrl(e.url) : null,
+  })).filter(e => e.title && Number.isFinite(e.startsAt));
+  const upcoming = clean.filter(e => (e.endsAt || e.startsAt) >= t0 && e.startsAt <= t1)
+    .sort((a, b) => a.startsAt - b.startsAt).slice(0, MAX_IMPORT_EVENTS);
+  return { events: upcoming, total: clean.length, past: clean.filter(e => (e.endsAt || e.startsAt) < t0).length };
+}
+
+/**
+ * The self-check. Fetches the URL, detects iCal / RSS / HTML, extracts events.
+ * If an HTML page has nothing but links to a calendar or feed, it follows the
+ * first one that works. Returns:
+ *   { ok, kind, url, message, count, total, past, sample: [...], events }
+ * `ok` is true only if at least one upcoming event came out.
+ */
+async function checkSource(rawUrl, tz, depth = 0) {
+  const url = assertFetchable(rawUrl);
+  let got;
+  try { got = await fetchText(url); }
+  catch (e) {
+    const msg = e?.name === 'TimeoutError' ? 'The site took too long to answer' : (e?.message || 'Could not reach the site');
+    return { ok: false, url, kind: null, message: msg, count: 0, total: 0, past: 0, sample: [], events: [] };
+  }
+  const kind = detectKind(got.text, got.contentType);
+  let raw = [];
+  try {
+    raw = kind === 'ical' ? parseIcal(got.text, tz) : kind === 'rss' ? parseFeed(got.text, tz) : parseHtml(got.text, got.finalUrl, tz);
+  } catch (e) { console.error('[source] parse', e); }
+  const { events, total, past } = usefulEvents(raw);
+
+  if (!events.length && kind === 'html' && depth === 0) {
+    for (const feed of discoverFeeds(got.text, got.finalUrl)) {
+      let sub;
+      try { sub = await checkSource(feed, tz, 1); } catch { continue; }
+      if (sub.ok) return { ...sub, discoveredFrom: url, message: `Found a ${sub.kind === 'ical' ? 'calendar' : 'feed'} linked from that page and used it. ${sub.message}` };
+    }
+  }
+
+  const kindName = { ical: 'iCal calendar', rss: 'RSS/Atom feed', html: 'web page' }[kind];
+  let message;
+  if (events.length) message = `${kindName}: found ${events.length} upcoming event${events.length === 1 ? '' : 's'}.`;
+  else if (past && !events.length) message = `${kindName}: only past events (${past}). Nothing upcoming to import.`;
+  else if (kind === 'rss' && /<(item|entry)\b/i.test(got.text)) message = 'This feed has posts, but none of them carry an event date. Look for the calendar\'s own RSS or iCal link instead.';
+  else if (kind === 'html') message = "Couldn't find any events on this page. Look for an \"iCal\", \"Subscribe\" or \"RSS\" link on the town's calendar and try that address instead.";
+  else message = `${kindName}: no usable events found.`;
+
+  return {
+    ok: events.length > 0, url, kind, message, count: events.length, total, past,
+    sample: events.slice(0, 5).map(e => ({ title: e.title, startsAt: e.startsAt, allDay: e.allDay, location: e.location })),
+    events,
+  };
+}
+
+async function importEvents(env, source, events) {
+  const t = now();
+  const stmts = events.map(e => env.DB.prepare(
+    `INSERT INTO events (id, town_id, user_id, source_id, external_id, title, description, location, url, starts_at, ends_at, all_day, visibility, created_at, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'public', ?13, ?13)
+     ON CONFLICT(source_id, external_id) DO UPDATE SET
+       title = excluded.title, description = excluded.description, location = excluded.location, url = excluded.url,
+       starts_at = excluded.starts_at, ends_at = excluded.ends_at, all_day = excluded.all_day, updated_at = excluded.updated_at`)
+    .bind(newId(), source.town_id, source.user_id, source.id,
+          e.externalId ? String(e.externalId).slice(0, 300) : `h:${e.startsAt}:${e.title.toLowerCase().slice(0, 120)}`,
+          e.title, e.description, e.location, e.url, e.startsAt, e.endsAt, e.allDay ? 1 : 0, t));
+  for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+  // Upcoming events that vanished from the source were cancelled or moved.
+  await env.DB.prepare('DELETE FROM events WHERE source_id = ?1 AND starts_at > ?2 AND updated_at < ?3')
+    .bind(source.id, now(), t).run();
+}
+
+async function townTz(env, townId) {
+  const t = await env.DB.prepare('SELECT timezone FROM towns WHERE id = ?1').bind(townId).first();
+  return t?.timezone || null;
+}
+
+async function refreshSource(env, source) {
+  const result = await checkSource(source.url, await townTz(env, source.town_id), 1);
+  const t = now();
+  if (result.ok) {
+    await importEvents(env, source, result.events);
+    await env.DB.prepare(
+      `UPDATE sources SET status = 'ok', last_checked_at = ?2, last_ok_at = ?2, last_count = ?3, last_error = NULL, fail_count = 0 WHERE id = ?1`)
+      .bind(source.id, t, result.count).run();
+  } else {
+    const fails = source.fail_count + 1;
+    await env.DB.prepare(
+      `UPDATE sources SET status = ?2, last_checked_at = ?3, last_error = ?4, fail_count = ?5 WHERE id = ?1`)
+      .bind(source.id, fails >= SOURCE_FAIL_PAUSE ? 'paused' : 'failing', t, result.message, fails).run();
+  }
+  return result;
+}
+
+const sourceOut = s => ({
+  id: s.id, townId: s.town_id, townName: s.town_name, url: s.url, kind: s.kind, label: s.label, status: s.status,
+  lastCheckedAt: s.last_checked_at, lastOkAt: s.last_ok_at, lastCount: s.last_count, lastError: s.last_error,
+});
+
+async function handleSources(request, env, path, me) {
+  const m = request.method;
+
+  // Dry run: { url, townId? } → self-check result, nothing saved.
+  if (path === '/sources/check' && m === 'POST') {
+    await rateLimit(env, 'source', me.id);
+    const body = await readJson(request);
+    const tz = body.townId ? await townTz(env, String(body.townId)) : validTimezone(body.timezone);
+    const { events, ...result } = await checkSource(body.url, tz);
+    return { result };
+  }
+
+  // Add: { townId, url, label? }. Runs the self-check and refuses sources
+  // that don't yield any upcoming events. On success imports them right away.
+  if (path === '/sources' && m === 'POST') {
+    await rateLimit(env, 'source', me.id);
+    const body = await readJson(request);
+    const townId = String(body.townId || '');
+    const onList = await env.DB.prepare('SELECT 1 FROM user_towns WHERE user_id = ?1 AND town_id = ?2').bind(me.id, townId).first();
+    if (!onList) fail(400, 'Add the town to your list first');
+    const { n } = await env.DB.prepare('SELECT COUNT(*) AS n FROM sources WHERE user_id = ?1').bind(me.id).first();
+    if (n >= 25) fail(400, 'You can have up to 25 sources');
+
+    const result = await checkSource(body.url, await townTz(env, townId));
+    const { events, ...publicResult } = result;
+    if (!result.ok) return json({ error: result.message, result: publicResult }, 422);
+
+    const dup = await env.DB.prepare('SELECT id FROM sources WHERE user_id = ?1 AND town_id = ?2 AND url = ?3')
+      .bind(me.id, townId, result.url).first();
+    if (dup) fail(409, 'You already added this source for that town');
+
+    const t = now();
+    const source = { id: newId(), town_id: townId, user_id: me.id, url: result.url, kind: result.kind,
+      label: clip(body.label, LEN.label) || new URL(result.url).hostname.replace(/^www\./, '') };
+    await env.DB.prepare(
+      `INSERT INTO sources (id, town_id, user_id, url, kind, label, status, last_checked_at, last_ok_at, last_count, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', ?7, ?7, ?8, ?7)`)
+      .bind(source.id, townId, me.id, source.url, source.kind, source.label, t, result.count).run();
+    await importEvents(env, source, events);
+    return { result: publicResult, source: { ...sourceOut({ ...source, status: 'ok', last_checked_at: t, last_ok_at: t, last_count: result.count }) } };
+  }
+
+  if (path === '/me/sources' && m === 'GET') {
+    const { results } = await env.DB.prepare(
+      `SELECT s.*, t.name AS town_name FROM sources s JOIN towns t ON t.id = s.town_id WHERE s.user_id = ?1 ORDER BY t.name, s.created_at`)
+      .bind(me.id).all();
+    return { sources: results.map(sourceOut) };
+  }
+
+  let r;
+  if ((r = path.match(/^\/sources\/([^/]+)(\/refresh)?$/))) {
+    const s = await env.DB.prepare('SELECT * FROM sources WHERE id = ?1 AND user_id = ?2').bind(r[1], me.id).first();
+    if (!s) fail(404, 'No such source');
+    if (r[2] && m === 'POST') {
+      await rateLimit(env, 'source', me.id);
+      const { events, ...result } = await refreshSource(env, s);
+      return { result };
+    }
+    if (!r[2] && m === 'DELETE') {
+      // Imported events go with it (ON DELETE CASCADE).
+      await env.DB.prepare('DELETE FROM sources WHERE id = ?1').bind(s.id).run();
+      return { ok: true };
+    }
+  }
+  return undefined;
+}
+
+// ── Cron ──────────────────────────────────────────────────────────────────
+
+async function runCron(env) {
+  const due = now() - SOURCE_REFRESH_HOURS * 3600e3;
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM sources WHERE status != 'paused' AND (last_checked_at IS NULL OR last_checked_at < ?1)
+     ORDER BY last_checked_at LIMIT ?2`).bind(due, SOURCES_PER_CRON).all();
+  for (const s of results) {
+    try { await refreshSource(env, s); } catch (e) { console.error('[cron] source', s.id, e); }
+  }
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM events WHERE COALESCE(ends_at, starts_at) < ?1').bind(now() - PRUNE_AFTER_DAYS * 86400e3),
+    env.DB.prepare('DELETE FROM rate_limits WHERE window_start < ?1').bind(Math.floor(now() / 1000) - 86400),
+    env.DB.prepare('DELETE FROM sessions WHERE last_seen_at < ?1').bind(now() - 365 * 86400e3),
+  ]);
+}
+
+// ── Router ────────────────────────────────────────────────────────────────
+
+async function route(request, env, url) {
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+  const ip   = request.headers.get('CF-Connecting-IP') || 'unknown';
+  if (path === '/' || path === '/ping') return { ok: true, app: 'hometown-happenings', version: APP_VERSION };
+  if (path.startsWith('/auth/')) return handleAuth(request, env, path, ip);
+
+  const me = await currentUser(request, env);
+  let out;
+  if (path.startsWith('/admin/')) out = await handleAdmin(request, env, path, me);
+  else {
+    for (const h of [handleUsers, handleTowns, handleEvents]) {
+      out = await h(request, env, path, url, me);
+      if (out !== undefined) break;
+    }
+    if (out === undefined && (path.startsWith('/sources') || path === '/me/sources')) out = await handleSources(request, env, path, me);
+  }
+  if (out === undefined) fail(404, 'Not found');
+  return out;
+}
+
+export default {
+  async fetch(request, env) {
+    const url  = new URL(request.url);
+    const cors = corsHeaders(request, env);
+    const open = url.pathname === '/' || url.pathname === '/ping';
+
+    if (request.method === 'OPTIONS') return new Response(null, { status: cors ? 204 : 403, headers: cors || {} });
+    if (!cors && !open) return json({ error: 'Origin not allowed. Add it to ALLOWED_ORIGINS.' }, 403);
+    const headers = cors || { 'Access-Control-Allow-Origin': '*' };
+    if (!env.DB) return json({ error: 'D1 database not bound. Add a D1 binding named DB.' }, 500, headers);
+    try { await ensureSchema(env); }
+    catch (e) { console.error('[setup]', e); return json({ error: 'Could not set up the database tables: ' + (e?.message || e) }, 500, headers); }
+
+    try {
+      const out = await route(request, env, url);
+      if (out instanceof Response) {
+        const res = new Response(out.body, out);
+        for (const [k, v] of Object.entries(headers)) res.headers.set(k, v);
+        return res;
+      }
+      return json(out, 200, headers);
+    } catch (e) {
+      if (e instanceof HttpError) {
+        const extra = e.extra?.retryAfter ? { 'Retry-After': String(e.extra.retryAfter) } : {};
+        return json({ error: e.message, ...e.extra }, e.status, { ...headers, ...extra });
+      }
+      console.error('[worker]', e);
+      return json({ error: 'Something went wrong on the server' }, 500, headers);
+    }
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(ensureSchema(env).then(() => runCron(env)));
+  },
+};
