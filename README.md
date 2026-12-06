@@ -25,7 +25,7 @@ No build tools, no npm, no framework. Static files on GitHub Pages and a Cloudfl
 | iCal | `VEVENT`s with `TZID`, UTC or all-day times, Windows zone names, `EXDATE`, cancelled events skipped, and common repeats (`DAILY`, `WEEKLY` with `BYDAY`, `MONTHLY` by date or "2nd Tuesday", `YEARLY`) expanded a year ahead |
 | RSS / Atom | Items that carry a real event date: `ev:startdate`, `xCal:dtstart`, CivicPlus `calendarEvent:EventDates`/`EventTimes`, Trumba, LiveWhale, or an "Event date:" line in the text. Plain news feeds (only `pubDate`) are rejected with a hint |
 | JSON feed | FullCalendar-style event arrays (`title`, `start`, `end`, `allDay`, `rrule`, `duration`). Revize city sites (e.g. Woodstock, GA): paste the calendar page (`…/calendar.php`) and the check finds the site's `revizeCalendar/calendar_data_handler.php` feed itself, including repeating meetings and skipped dates |
-| Web page | schema.org `Event` in JSON-LD (including `@graph` and subtypes like `MusicEvent`), or microdata (schema.org or the older data-vocabulary.org, which Granicus govAccess city sites use, e.g. Canton, GA's events list). Paginated lists are followed through "Next page" (up to 6 pages). If the page has no events but links to a calendar or feed, the check follows that link and uses it |
+| Web page | schema.org `Event` in JSON-LD (including `@graph` and subtypes like `MusicEvent`), or microdata (schema.org or the older data-vocabulary.org, which Granicus govAccess city sites use, e.g. Canton, GA's events list). Paginated lists are followed through "Next page" (up to 6 pages). When a list has no place or description (Granicus lists don't), the check reads each event's own page on the same site to fill them in: up to 15 pages per refresh, a few at a time, and each page is read once and remembered, so later refreshes only read pages for new events. If the page has no events but links to a calendar or feed, the check follows that link and uses it |
 
 A source passes only if it yields at least one event that hasn't ended yet and starts within a year (same "ended" rule as the feed). When a refresh later fails, the source is marked **Failing**; after 10 failures in a row it's **Paused**. Upcoming imported events that disappear from the source are removed on the next refresh.
 
@@ -102,7 +102,7 @@ Worker → **Settings → Variables and Secrets → Add**, type **Text**, one pe
 
 ### 5. Add the cron trigger
 
-Worker → **Settings → Trigger Events → Add → Cron Triggers**, enter `0 * * * *`, **Add**. Each hourly run refreshes up to 15 sources that haven't been checked in 12 hours, and deletes events that ended more than 60 days ago. Without it, sources only update when someone presses **Refresh**.
+Worker → **Settings → Trigger Events → Add → Cron Triggers**, enter `0 * * * *`, **Add**. Each hourly run refreshes up to 4 sources (the free Workers plan allows about 50 outbound requests and database calls per run) that haven't been checked in 12 hours, and deletes events that ended more than 60 days ago. Without it, sources only update when someone presses **Refresh**.
 
 ### 6. Check it
 
