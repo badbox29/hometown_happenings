@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = '0.5.2';
+const APP_VERSION = '0.6.0';
 
 // ── Helpers ───────────────────────────────────────────────────────
 const $   = id => document.getElementById(id);
@@ -721,7 +721,8 @@ async function loadSources() {
       return `<li data-id="${esc(s.id)}"><div class="main"><b>${esc(s.label)}</b> ${status}
           <div class="sub">${esc(s.townName)} · ${esc({ ical: 'iCal', rss: 'RSS', json: 'Calendar data', html: 'Web page' }[s.kind] || s.kind)} · ${esc(checked)}</div>
           <div class="sub">${esc(s.url)}</div>
-          ${s.lastError && s.status !== 'ok' ? `<div class="sub" style="color:var(--accent)">${esc(s.lastError)}</div>` : ''}</div>
+          ${s.lastError && s.status !== 'ok' ? `<div class="sub" style="color:var(--accent)">${esc(s.lastError)}</div>` : ''}
+          ${s.detailsBlocked ? `<div class="sub">This site doesn't allow automated access to its event pages, so its events show title, time and link only.</div>` : ''}</div>
         <span><button class="btn small" data-act="refresh">Refresh</button> <button class="linkish danger" data-act="delete">Remove</button></span></li>`;
     }).join('') : '<li class="muted">No sources yet.</li>';
   } catch (x) { el.innerHTML = `<li class="form-error">${esc(errMsg(x))}</li>`; return; }
