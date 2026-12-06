@@ -27,7 +27,7 @@
  * it as `Authorization: Bearer …`.
  */
 
-const APP_VERSION           = '0.5.0';
+const APP_VERSION           = '0.5.2';
 const SESSION_TOUCH_MS      = 60 * 60 * 1000;     // update last_seen at most hourly
 const REPORT_HIDE_THRESHOLD = 3;                  // distinct reporters before auto-hide
 const SOURCE_REFRESH_HOURS  = 12;
@@ -720,7 +720,7 @@ async function fetchText(url, budget) {
     },
     cf: { cacheTtl: 300 },
   });
-  if (!res.ok) throw new Error(`The site answered ${res.status} ${res.statusText || ''}`.trim());
+  if (!res.ok) { const err = new Error(`The site answered ${res.status} ${res.statusText || ''}`.trim()); err.status = res.status; throw err; }
   const len = Number(res.headers.get('Content-Length') || 0);
   if (len > MAX_SOURCE_BYTES) throw new Error('The page is too large to import');
   const reader = res.body.getReader();
@@ -1109,36 +1109,65 @@ function parseDetailPage(text, baseUrl, tz) {
  * reused instead of fetched again.
  */
 async function enrichFromDetails(events, sourceUrl, tz, budget, known, cap) {
-  let host; try { host = new URL(sourceUrl).host; } catch { return; }
+  const stats = { needed: 0, read: 0, filled: 0, unrecognized: 0, failed: 0, statuses: {}, cached: 0, complete: 0, noLink: 0, otherSite: 0, sampleUrl: null };
+  // Same site, ignoring "www." (a source saved as cantonga.gov still matches www.cantonga.gov links).
+  const site = u => new URL(u).hostname.toLowerCase().replace(/^www\./, '');
+  let host; try { host = site(sourceUrl); } catch { return stats; }
   const todo = [];
   for (const e of events) {
     const k = known?.get(eventExtId(e));
     if (k) {
       if (!e.location && k.location) e.location = k.location;
       if (!e.description && k.description) e.description = k.description;
-      if (k.details_at) { e.detailsAt = k.details_at; continue; }
+      // Only trust "already read" when that read found something.
+      if (k.details_at && (k.location || k.description)) { e.detailsAt = k.details_at; stats.cached++; continue; }
     }
-    if (e.location && e.description) continue;
-    try { if (!e.url || new URL(e.url).host !== host) continue; } catch { continue; }
+    if (e.location && e.description) { stats.complete++; continue; }
+    if (!e.url) { stats.noLink++; continue; }
+    try { if (site(e.url) !== host) { stats.otherSite++; continue; } } catch { stats.noLink++; continue; }
     todo.push(e);
   }
-  let failures = 0;
+  stats.needed = todo.length;
   const queue = todo.slice(0, cap);
   const worker = async () => {
-    while (queue.length && failures < 3 && budget.left > 2) {
+    while (queue.length && stats.failed < 3 && budget.left > 2) {
       const e = queue.shift();
+      stats.sampleUrl ||= e.url;
       try {
         const page = await fetchText(e.url, budget);
+        stats.read++;
         const d = parseDetailPage(page.text, page.finalUrl, tz);
-        if (d) {
-          if (!e.location && d.location) e.location = clip(d.location, LEN.location);
-          if (d.description && d.description !== e.title && (!e.description || d.description.length > e.description.length)) e.description = clip(d.description, LEN.description);
-        }
+        if (!d || (!d.location && !d.description)) { stats.unrecognized++; continue; }   // retry next time
+        if (!e.location && d.location) e.location = clip(d.location, LEN.location);
+        if (d.description && d.description !== e.title && (!e.description || d.description.length > e.description.length)) e.description = clip(d.description, LEN.description);
         e.detailsAt = now();
-      } catch { failures++; }
+        stats.filled++;
+      } catch (err) {
+        stats.failed++;
+        const k = err?.status || (err?.name === 'TimeoutError' ? 'timeout' : 'error');
+        stats.statuses[k] = (stats.statuses[k] || 0) + 1;
+      }
     }
   };
   await Promise.all([worker(), worker(), worker()]);
+  console.log('[details]', sourceUrl, JSON.stringify(stats));
+  return stats;
+}
+
+// Plain-language summary for the Refresh / Add result.
+function detailsSummary(st) {
+  if (!st) return '';
+  const bits = [];
+  if (st.noLink) bits.push(`${st.noLink} event${st.noLink === 1 ? ' has' : 's have'} no link to an event page`);
+  if (st.otherSite) bits.push(`${st.otherSite} link${st.otherSite === 1 ? '' : 's'} to another site, skipped`);
+  if (st.filled) bits.push(`filled in ${st.filled} from their event pages`);
+  if (st.cached) bits.push(`${st.cached} already filled in earlier`);
+  if (st.unrecognized) bits.push(`${st.unrecognized} event page${st.unrecognized === 1 ? '' : 's'} had no details I could read`);
+  if (st.failed) bits.push(`${st.failed} event page${st.failed === 1 ? '' : 's'} couldn't be opened (${Object.entries(st.statuses).map(([k, v]) => `${k}${v > 1 ? ` ×${v}` : ''}`).join(', ')})`);
+  const left = st.needed - st.read - st.failed;
+  if (left > 0) bits.push(`${left} more next refresh`);
+  if (!bits.length) bits.push(st.complete ? 'already included in the source' : 'nothing to look up');
+  return ` Places & descriptions: ${bits.join('; ')}.`;
 }
 
 const eventExtId = e => e.externalId ? String(e.externalId).slice(0, 300) : `h:${e.startsAt}:${String(e.title).toLowerCase().slice(0, 120)}`;
@@ -1374,7 +1403,10 @@ async function refreshSource(env, source, budget = newBudget(FETCH_BUDGET_REQUES
   const result = await checkSource(source.url, tz, 1, budget);
   const t = now();
   if (result.ok) {
-    await enrichFromDetails(result.events, result.url, tz, budget, await knownDetails(env, source.id), DETAIL_FETCHES_ADD);
+    if (result.kind === 'html') {
+      result.details = await enrichFromDetails(result.events, result.url, tz, budget, await knownDetails(env, source.id), DETAIL_FETCHES_ADD);
+      result.message += detailsSummary(result.details);
+    }
     await importEvents(env, source, result.events, [env.DB.prepare(
       `UPDATE sources SET status = 'ok', last_checked_at = ?2, last_ok_at = ?2, last_count = ?3, last_error = NULL, fail_count = 0 WHERE id = ?1`)
       .bind(source.id, t, result.count)]);
@@ -1402,9 +1434,10 @@ async function handleSources(request, env, path, me) {
     const tz = body.townId ? await townTz(env, String(body.townId)) : validTimezone(body.timezone);
     const budget = newBudget(FETCH_BUDGET_REQUEST);
     const { events, ...result } = await checkSource(body.url, tz, 0, budget);
-    if (result.ok) {
+    if (result.ok && result.kind === 'html') {
       const sample = events.slice(0, DETAIL_FETCHES_CHECK);
-      await enrichFromDetails(sample, result.url, tz, budget, null, DETAIL_FETCHES_CHECK);
+      result.details = await enrichFromDetails(sample, result.url, tz, budget, null, DETAIL_FETCHES_CHECK);
+      result.message += detailsSummary(result.details);
       result.sample = sample.map(e => ({ title: e.title, startsAt: e.startsAt, allDay: e.allDay, location: e.location }));
     }
     return { result };
@@ -1438,7 +1471,10 @@ async function handleSources(request, env, path, me) {
       `INSERT INTO sources (id, town_id, user_id, url, kind, label, status, last_checked_at, last_ok_at, last_count, created_at)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', ?7, ?7, ?8, ?7)`)
       .bind(source.id, townId, me.id, source.url, source.kind, source.label, t, result.count).run();
-    await enrichFromDetails(events, result.url, tz, budget, null, DETAIL_FETCHES_ADD);
+    if (result.kind === 'html') {
+      publicResult.details = await enrichFromDetails(events, result.url, tz, budget, null, DETAIL_FETCHES_ADD);
+      publicResult.message += detailsSummary(publicResult.details);
+    }
     publicResult.sample = events.slice(0, 5).map(e => ({ title: e.title, startsAt: e.startsAt, allDay: e.allDay, location: e.location }));
     await importEvents(env, source, events);
     return { result: publicResult, source: { ...sourceOut({ ...source, status: 'ok', last_checked_at: t, last_ok_at: t, last_count: result.count }) } };
