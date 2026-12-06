@@ -27,11 +27,15 @@
  * it as `Authorization: Bearer …`.
  */
 
-const APP_VERSION           = '0.3.0';
+const APP_VERSION           = '0.5.0';
 const SESSION_TOUCH_MS      = 60 * 60 * 1000;     // update last_seen at most hourly
 const REPORT_HIDE_THRESHOLD = 3;                  // distinct reporters before auto-hide
 const SOURCE_REFRESH_HOURS  = 12;
-const SOURCES_PER_CRON      = 15;
+const SOURCES_PER_CRON      = 4;                  // free plan: ~50 fetches + D1 queries per run
+const FETCH_BUDGET_REQUEST  = 30;                 // outbound fetches per API request
+const FETCH_BUDGET_CRON     = 26;                 // outbound fetches per cron run, shared by its sources
+const DETAIL_FETCHES_ADD    = 15;                 // detail pages read when a source is added/refreshed
+const DETAIL_FETCHES_CHECK  = 5;                  // …and for a "Just test it" preview
 const SOURCE_FAIL_PAUSE     = 10;                 // consecutive failures before pausing
 const FETCH_TIMEOUT_MS      = 10_000;
 const MAX_SOURCE_BYTES      = 3 * 1024 * 1024;
@@ -57,7 +61,7 @@ const LEN = { title: 200, description: 4000, location: 300, url: 1000, displayNa
 // repeat) and records SCHEMA_VERSION in the meta table. To change the schema
 // later, add statements here and bump SCHEMA_VERSION.
 
-const SCHEMA_VERSION = '2';   // 2: users.is_admin (first account is admin)
+const SCHEMA_VERSION = '3';   // 2: users.is_admin (first account is admin); 3: events.details_at
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS users ( id TEXT PRIMARY KEY, handle TEXT NOT NULL UNIQUE COLLATE NOCASE, display_name TEXT NOT NULL, google_sub TEXT UNIQUE, token_hash TEXT UNIQUE, is_admin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL )`,
   `CREATE TABLE IF NOT EXISTS sessions ( token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL )`,
@@ -69,7 +73,7 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_follows_followee ON follows(followee_id)`,
   `CREATE TABLE IF NOT EXISTS sources ( id TEXT PRIMARY KEY, town_id TEXT NOT NULL REFERENCES towns(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, url TEXT NOT NULL, kind TEXT NOT NULL, label TEXT, status TEXT NOT NULL DEFAULT 'ok', last_checked_at INTEGER, last_ok_at INTEGER, last_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, fail_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, UNIQUE (user_id, town_id, url) )`,
   `CREATE INDEX IF NOT EXISTS idx_sources_due ON sources(status, last_checked_at)`,
-  `CREATE TABLE IF NOT EXISTS events ( id TEXT PRIMARY KEY, town_id TEXT NOT NULL REFERENCES towns(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, source_id TEXT REFERENCES sources(id) ON DELETE CASCADE, external_id TEXT, title TEXT NOT NULL, description TEXT, location TEXT, url TEXT, starts_at INTEGER NOT NULL, ends_at INTEGER, all_day INTEGER NOT NULL DEFAULT 0, visibility TEXT NOT NULL DEFAULT 'public', hidden INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (source_id, external_id) )`,
+  `CREATE TABLE IF NOT EXISTS events ( id TEXT PRIMARY KEY, town_id TEXT NOT NULL REFERENCES towns(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, source_id TEXT REFERENCES sources(id) ON DELETE CASCADE, external_id TEXT, title TEXT NOT NULL, description TEXT, location TEXT, url TEXT, starts_at INTEGER NOT NULL, ends_at INTEGER, all_day INTEGER NOT NULL DEFAULT 0, visibility TEXT NOT NULL DEFAULT 'public', hidden INTEGER NOT NULL DEFAULT 0, details_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (source_id, external_id) )`,
   `CREATE INDEX IF NOT EXISTS idx_events_town_start ON events(town_id, starts_at)`,
   `CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id, starts_at)`,
   `CREATE TABLE IF NOT EXISTS reports ( id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE, reporter_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, reason TEXT NOT NULL, note TEXT, status TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL, UNIQUE (event_id, reporter_id) )`,
@@ -91,8 +95,15 @@ async function ensureSchema(env) {
   ]);
   // v2: databases created by v1 lack users.is_admin. ADD COLUMN has no IF NOT
   // EXISTS, so ignore the "duplicate column" error on databases that have it.
-  try { await env.DB.prepare('ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0').run(); }
-  catch (e) { if (!/duplicate column/i.test(String(e?.message || e))) throw e; }
+  // Columns added after v1. ADD COLUMN has no IF NOT EXISTS, so ignore the
+  // "duplicate column" error on databases that already have them.
+  for (const sql of [
+    'ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0',   // v2
+    'ALTER TABLE events ADD COLUMN details_at INTEGER',                   // v3
+  ]) {
+    try { await env.DB.prepare(sql).run(); }
+    catch (e) { if (!/duplicate column/i.test(String(e?.message || e))) throw e; }
+  }
   await env.DB.batch([
     // If there are accounts but no admin yet, the oldest one becomes admin.
     env.DB.prepare(`UPDATE users SET is_admin = 1 WHERE id = (SELECT id FROM users ORDER BY created_at LIMIT 1)
@@ -695,7 +706,11 @@ function assertFetchable(raw) {
   return u.toString();
 }
 
-async function fetchText(url) {
+// `budget` ({ left }) caps outbound requests per Worker invocation. Free
+// Workers allow about 50 subrequests + D1 queries in one invocation.
+const newBudget = n => ({ left: n });
+async function fetchText(url, budget) {
+  if (budget) { if (budget.left <= 0) throw new Error('Fetch budget used up'); budget.left--; }
   const res = await fetch(url, {
     redirect: 'follow',
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -1014,28 +1029,125 @@ function parseHtml(text, baseUrl, tz) {
     .filter(c => /itemprop=["']startDate["']/i.test(c));
   const seen = new Set();
   for (const c of chunks) {
-    const chunk = c.slice(0, 8000);
-    const prop = p => {
-      const a = chunk.match(new RegExp(`itemprop=["']${p}["'][^>]*?(?:content|datetime)=["']([^"']+)["']`, 'i')) ||
-                chunk.match(new RegExp(`(?:content|datetime)=["']([^"']+)["'][^>]*?itemprop=["']${p}["']`, 'i'));
-      if (a) return decodeEntities(a[1]);
-      const b = chunk.match(new RegExp(`<(\\w+)[^>]*itemprop=["']${p}["'][^>]*>([\\s\\S]*?)<\\/\\1>`, 'i'));
-      return b ? stripTags(b[2]) : '';
-    };
-    const start = parseIsoLocal(prop('startDate'), tz);
-    const title = prop('name') || prop('summary');
-    if (!start || !title) continue;
-    const end = parseIsoLocal(prop('endDate'), tz);
-    const href = (chunk.match(/itemprop=["']url["'][^>]*href=["']([^"']+)["']/i) || chunk.match(/href=["']([^"']+)["'][^>]*itemprop=["']url["']/i) || [])[1];
-    let url = null; try { url = href ? new URL(decodeEntities(href), baseUrl).toString() : null; } catch {}
-    const desc = prop('description') || stripTags((chunk.match(/<(p|div)[^>]*class=["'][^"']*desc[^"']*["'][^>]*>([\s\S]*?)<\/\1>/i) || [])[2] || '');
-    const key = `${start.t}|${title}|${url}`;
+    const ev = microdataEvent(c.slice(0, 8000), baseUrl, tz);
+    if (!ev) continue;
+    const key = `${ev.startsAt}|${ev.title}|${ev.url}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ title, description: desc, location: prop('location'), url,
-      startsAt: start.t, endsAt: end && end.t > start.t ? end.t : null, allDay: start.allDay, externalId: url });
+    out.push(ev);
   }
   return out;
+}
+
+function microdataEvent(chunk, baseUrl, tz) {
+  const prop = p => {
+    const a = chunk.match(new RegExp(`itemprop=["']${p}["'][^>]*?(?:content|datetime)=["']([^"']+)["']`, 'i')) ||
+              chunk.match(new RegExp(`(?:content|datetime)=["']([^"']+)["'][^>]*?itemprop=["']${p}["']`, 'i'));
+    if (a) return decodeEntities(a[1]);
+    const b = chunk.match(new RegExp(`<(\\w+)[^>]*itemprop=["']${p}["'][^>]*>([\\s\\S]*?)<\\/\\1>`, 'i'));
+    return b ? stripTags(b[2]) : '';
+  };
+  const start = parseIsoLocal(prop('startDate'), tz);
+  const title = prop('summary') || prop('name');
+  if (!start || !title) return null;
+  const end = parseIsoLocal(prop('endDate'), tz);
+  const href = (chunk.match(/itemprop=["']url["'][^>]*href=["']([^"']+)["']/i) || chunk.match(/href=["']([^"']+)["'][^>]*itemprop=["']url["']/i) || [])[1];
+  let url = null; try { url = href ? new URL(decodeEntities(href), baseUrl).toString() : null; } catch {}
+  const desc = prop('description') || stripTags((chunk.match(/<(p|div)[^>]*class=["'][^"']*desc[^"']*["'][^>]*>([\s\S]*?)<\/\1>/i) || [])[2] || '');
+  return { title, description: desc, location: tidyLocation(locationProp(chunk) || prop('location')), url,
+    startsAt: start.t, endsAt: end && end.t > start.t ? end.t : null, allDay: start.allDay, externalId: url };
+}
+
+// itemprop="location" usually wraps a nested place (name + address), so take
+// everything up to the end of that block rather than the first closing tag.
+function locationProp(chunk) {
+  const i = chunk.search(/itemprop=["']location["']/i);
+  if (i < 0) return '';
+  const open = chunk.lastIndexOf('<', i);
+  const tag = (chunk.slice(open + 1).match(/^(\w+)/) || [])[1];
+  if (!tag) return '';
+  let depth = 0, re = new RegExp(`<(/?)${tag}\\b[^>]*>`, 'gi'); re.lastIndex = open; let m;
+  while ((m = re.exec(chunk))) {
+    depth += m[1] ? -1 : 1;
+    if (depth === 0) return stripTags(chunk.slice(open, m.index + m[0].length).replace(/<a\b[^>]*maps[^>]*>[\s\S]*?<\/a>/gi, m2 => m2.replace(/<[^>]+>/g, ' ')));
+    if (re.lastIndex - open > 4000) break;
+  }
+  return '';
+}
+
+// "Cannon Park, Cannon Park, 130 East Main Street\nCanton, Georgia" → one line, no repeats.
+function tidyLocation(loc) {
+  const parts = String(loc || '').split(/\s*(?:,|\n)\s*/).map(x => x.trim()).filter(Boolean);
+  return parts.filter((x, i) => parts.findIndex(y => y.toLowerCase() === x.toLowerCase()) === i).join(', ').slice(0, LEN.location) || null;
+}
+
+// An event's own page. JSON-LD first; otherwise microdata over the whole page
+// (detail pages keep title, dates, place and description in one item).
+function parseDetailPage(text, baseUrl, tz) {
+  const ld = parseHtml(text.replace(/itemprop=/gi, 'data-xip='), baseUrl, tz)[0] || null;   // JSON-LD only
+  let micro = null;
+  const i = text.search(/itemprop=["'](?:summary|startDate)["']/i);
+  if (i >= 0) {
+    const t = text.lastIndexOf('itemtype=', i);
+    const startAt = t > 0 ? text.lastIndexOf('<', t) : Math.max(0, i - 2000);
+    micro = microdataEvent(text.slice(startAt, startAt + 60000), baseUrl, tz);
+  }
+  if (!ld && !micro) return null;
+  // Use whichever has the fuller description; some CMSs put only the title in JSON-LD.
+  const title = (ld || micro).title;
+  const descs = [micro?.description, ld?.description].filter(d => d && d.trim() !== title.trim());
+  return { ...(micro || ld), title,
+    location: tidyLocation(micro?.location || ld?.location),
+    description: descs.sort((x, y) => y.length - x.length)[0] || '' };
+}
+
+/**
+ * Fill in place and description for list-only sources (e.g. Granicus
+ * govAccess lists) from each event's own page on the same site. Polite:
+ * at most `cap` pages, a few at a time, stops after repeated failures, and
+ * events whose page was already read (`known`, from the database) are
+ * reused instead of fetched again.
+ */
+async function enrichFromDetails(events, sourceUrl, tz, budget, known, cap) {
+  let host; try { host = new URL(sourceUrl).host; } catch { return; }
+  const todo = [];
+  for (const e of events) {
+    const k = known?.get(eventExtId(e));
+    if (k) {
+      if (!e.location && k.location) e.location = k.location;
+      if (!e.description && k.description) e.description = k.description;
+      if (k.details_at) { e.detailsAt = k.details_at; continue; }
+    }
+    if (e.location && e.description) continue;
+    try { if (!e.url || new URL(e.url).host !== host) continue; } catch { continue; }
+    todo.push(e);
+  }
+  let failures = 0;
+  const queue = todo.slice(0, cap);
+  const worker = async () => {
+    while (queue.length && failures < 3 && budget.left > 2) {
+      const e = queue.shift();
+      try {
+        const page = await fetchText(e.url, budget);
+        const d = parseDetailPage(page.text, page.finalUrl, tz);
+        if (d) {
+          if (!e.location && d.location) e.location = clip(d.location, LEN.location);
+          if (d.description && d.description !== e.title && (!e.description || d.description.length > e.description.length)) e.description = clip(d.description, LEN.description);
+        }
+        e.detailsAt = now();
+      } catch { failures++; }
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+}
+
+const eventExtId = e => e.externalId ? String(e.externalId).slice(0, 300) : `h:${e.startsAt}:${String(e.title).toLowerCase().slice(0, 120)}`;
+
+async function knownDetails(env, sourceId) {
+  if (!sourceId) return null;
+  const { results } = await env.DB.prepare(
+    'SELECT external_id, location, description, details_at FROM events WHERE source_id = ?1').bind(sourceId).all();
+  return new Map(results.map(r => [r.external_id, r]));
 }
 
 // "Next page" link on a paginated event list (rel=next, aria-label="Next page",
@@ -1177,10 +1289,10 @@ function usefulEvents(raw) {
  *   { ok, kind, url, message, count, total, past, sample: [...], events }
  * `ok` is true only if at least one upcoming event came out.
  */
-async function checkSource(rawUrl, tz, depth = 0) {
+async function checkSource(rawUrl, tz, depth = 0, budget = newBudget(FETCH_BUDGET_REQUEST)) {
   const url = assertFetchable(rawUrl);
   let got;
-  try { got = await fetchText(url); }
+  try { got = await fetchText(url, budget); }
   catch (e) {
     const msg = e?.name === 'TimeoutError' ? 'The site took too long to answer' : (e?.message || 'Could not reach the site');
     return { ok: false, url, kind: null, message: msg, count: 0, total: 0, past: 0, sample: [], events: [] };
@@ -1202,7 +1314,7 @@ async function checkSource(rawUrl, tz, depth = 0) {
       if (!next || seenPages.has(next)) break;
       seenPages.add(next);
       let more;
-      try { more = await fetchText(next); } catch { break; }
+      try { more = await fetchText(next, budget); } catch { break; }
       const evs = parseHtml(more.text, more.finalUrl, tz);
       const before = raw.length;
       for (const e of evs) if (!raw.some(r => r.startsAt === e.startsAt && r.title === e.title && r.url === e.url)) raw.push(e);
@@ -1215,7 +1327,7 @@ async function checkSource(rawUrl, tz, depth = 0) {
   if (!events.length && kind === 'html' && depth === 0) {
     for (const feed of discoverFeeds(got.text, got.finalUrl)) {
       let sub;
-      try { sub = await checkSource(feed, tz, 1); } catch { continue; }
+      try { sub = await checkSource(feed, tz, 1, budget); } catch { continue; }
       if (sub.ok) return { ...sub, discoveredFrom: url, message: `Found a ${sub.kind === 'ical' ? 'calendar' : 'feed'} linked from that page and used it. ${sub.message}` };
     }
   }
@@ -1235,21 +1347,21 @@ async function checkSource(rawUrl, tz, depth = 0) {
   };
 }
 
-async function importEvents(env, source, events) {
+// Everything in one batch: D1 counts a batch as a single query.
+async function importEvents(env, source, events, extra = []) {
   const t = now();
   const stmts = events.map(e => env.DB.prepare(
-    `INSERT INTO events (id, town_id, user_id, source_id, external_id, title, description, location, url, starts_at, ends_at, all_day, visibility, created_at, updated_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'public', ?13, ?13)
+    `INSERT INTO events (id, town_id, user_id, source_id, external_id, title, description, location, url, starts_at, ends_at, all_day, visibility, details_at, created_at, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'public', ?14, ?13, ?13)
      ON CONFLICT(source_id, external_id) DO UPDATE SET
        title = excluded.title, description = excluded.description, location = excluded.location, url = excluded.url,
-       starts_at = excluded.starts_at, ends_at = excluded.ends_at, all_day = excluded.all_day, updated_at = excluded.updated_at`)
-    .bind(newId(), source.town_id, source.user_id, source.id,
-          e.externalId ? String(e.externalId).slice(0, 300) : `h:${e.startsAt}:${e.title.toLowerCase().slice(0, 120)}`,
-          e.title, e.description, e.location, e.url, e.startsAt, e.endsAt, e.allDay ? 1 : 0, t));
-  for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+       starts_at = excluded.starts_at, ends_at = excluded.ends_at, all_day = excluded.all_day,
+       details_at = COALESCE(excluded.details_at, events.details_at), updated_at = excluded.updated_at`)
+    .bind(newId(), source.town_id, source.user_id, source.id, eventExtId(e),
+          e.title, e.description, e.location, e.url, e.startsAt, e.endsAt, e.allDay ? 1 : 0, t, e.detailsAt || null));
   // Upcoming events that vanished from the source were cancelled or moved.
-  await env.DB.prepare('DELETE FROM events WHERE source_id = ?1 AND starts_at > ?2 AND updated_at < ?3')
-    .bind(source.id, now(), t).run();
+  stmts.push(env.DB.prepare('DELETE FROM events WHERE source_id = ?1 AND starts_at > ?2 AND updated_at < ?3').bind(source.id, now(), t));
+  await env.DB.batch([...stmts, ...extra]);
 }
 
 async function townTz(env, townId) {
@@ -1257,14 +1369,15 @@ async function townTz(env, townId) {
   return t?.timezone || null;
 }
 
-async function refreshSource(env, source) {
-  const result = await checkSource(source.url, await townTz(env, source.town_id), 1);
+async function refreshSource(env, source, budget = newBudget(FETCH_BUDGET_REQUEST)) {
+  const tz = await townTz(env, source.town_id);
+  const result = await checkSource(source.url, tz, 1, budget);
   const t = now();
   if (result.ok) {
-    await importEvents(env, source, result.events);
-    await env.DB.prepare(
+    await enrichFromDetails(result.events, result.url, tz, budget, await knownDetails(env, source.id), DETAIL_FETCHES_ADD);
+    await importEvents(env, source, result.events, [env.DB.prepare(
       `UPDATE sources SET status = 'ok', last_checked_at = ?2, last_ok_at = ?2, last_count = ?3, last_error = NULL, fail_count = 0 WHERE id = ?1`)
-      .bind(source.id, t, result.count).run();
+      .bind(source.id, t, result.count)]);
   } else {
     const fails = source.fail_count + 1;
     await env.DB.prepare(
@@ -1287,7 +1400,13 @@ async function handleSources(request, env, path, me) {
     await rateLimit(env, 'source', me.id);
     const body = await readJson(request);
     const tz = body.townId ? await townTz(env, String(body.townId)) : validTimezone(body.timezone);
-    const { events, ...result } = await checkSource(body.url, tz);
+    const budget = newBudget(FETCH_BUDGET_REQUEST);
+    const { events, ...result } = await checkSource(body.url, tz, 0, budget);
+    if (result.ok) {
+      const sample = events.slice(0, DETAIL_FETCHES_CHECK);
+      await enrichFromDetails(sample, result.url, tz, budget, null, DETAIL_FETCHES_CHECK);
+      result.sample = sample.map(e => ({ title: e.title, startsAt: e.startsAt, allDay: e.allDay, location: e.location }));
+    }
     return { result };
   }
 
@@ -1302,7 +1421,9 @@ async function handleSources(request, env, path, me) {
     const { n } = await env.DB.prepare('SELECT COUNT(*) AS n FROM sources WHERE user_id = ?1').bind(me.id).first();
     if (n >= 25) fail(400, 'You can have up to 25 sources');
 
-    const result = await checkSource(body.url, await townTz(env, townId));
+    const tz = await townTz(env, townId);
+    const budget = newBudget(FETCH_BUDGET_REQUEST);
+    const result = await checkSource(body.url, tz, 0, budget);
     const { events, ...publicResult } = result;
     if (!result.ok) return json({ error: result.message, result: publicResult }, 422);
 
@@ -1317,6 +1438,8 @@ async function handleSources(request, env, path, me) {
       `INSERT INTO sources (id, town_id, user_id, url, kind, label, status, last_checked_at, last_ok_at, last_count, created_at)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', ?7, ?7, ?8, ?7)`)
       .bind(source.id, townId, me.id, source.url, source.kind, source.label, t, result.count).run();
+    await enrichFromDetails(events, result.url, tz, budget, null, DETAIL_FETCHES_ADD);
+    publicResult.sample = events.slice(0, 5).map(e => ({ title: e.title, startsAt: e.startsAt, allDay: e.allDay, location: e.location }));
     await importEvents(env, source, events);
     return { result: publicResult, source: { ...sourceOut({ ...source, status: 'ok', last_checked_at: t, last_ok_at: t, last_count: result.count }) } };
   }
@@ -1353,8 +1476,10 @@ async function runCron(env) {
   const { results } = await env.DB.prepare(
     `SELECT * FROM sources WHERE status != 'paused' AND (last_checked_at IS NULL OR last_checked_at < ?1)
      ORDER BY last_checked_at LIMIT ?2`).bind(due, SOURCES_PER_CRON).all();
+  const budget = newBudget(FETCH_BUDGET_CRON);
   for (const s of results) {
-    try { await refreshSource(env, s); } catch (e) { console.error('[cron] source', s.id, e); }
+    if (budget.left < 6) break;   // leave the rest for the next hourly run
+    try { await refreshSource(env, s, budget); } catch (e) { console.error('[cron] source', s.id, e); }
   }
   await env.DB.batch([
     env.DB.prepare('DELETE FROM events WHERE COALESCE(ends_at, starts_at) < ?1').bind(now() - PRUNE_AFTER_DAYS * 86400e3),
