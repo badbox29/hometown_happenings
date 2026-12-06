@@ -27,7 +27,7 @@
  * it as `Authorization: Bearer …`.
  */
 
-const APP_VERSION           = '0.5.4';
+const APP_VERSION           = '0.6.0';
 const SESSION_TOUCH_MS      = 60 * 60 * 1000;     // update last_seen at most hourly
 const REPORT_HIDE_THRESHOLD = 3;                  // distinct reporters before auto-hide
 const SOURCE_REFRESH_HOURS  = 12;
@@ -35,7 +35,9 @@ const SOURCES_PER_CRON      = 4;                  // free plan: ~50 fetches + D1
 const FETCH_BUDGET_REQUEST  = 30;                 // outbound fetches per API request
 const FETCH_BUDGET_CRON     = 26;                 // outbound fetches per cron run, shared by its sources
 const DETAIL_FETCHES_ADD    = 15;                 // detail pages read when a source is added/refreshed
-const DETAIL_FETCHES_CHECK  = 5;                  // …and for a "Just test it" preview
+const DETAIL_FETCHES_CHECK  = 5;
+const DETAILS_RETRY_MS      = 24 * 3600e3;       // a site that refused event pages is asked again after a day
+const DETAILS_BLOCKED_NOTE  = " This site doesn't allow automated access to its event pages, so these events show title, time and link only. I'll try again in a day.";                  // …and for a "Just test it" preview
 const SOURCE_FAIL_PAUSE     = 10;                 // consecutive failures before pausing
 const FETCH_TIMEOUT_MS      = 10_000;
 const MAX_SOURCE_BYTES      = 3 * 1024 * 1024;
@@ -61,7 +63,7 @@ const LEN = { title: 200, description: 4000, location: 300, url: 1000, displayNa
 // repeat) and records SCHEMA_VERSION in the meta table. To change the schema
 // later, add statements here and bump SCHEMA_VERSION.
 
-const SCHEMA_VERSION = '3';   // 2: users.is_admin (first account is admin); 3: events.details_at
+const SCHEMA_VERSION = '4';   // 2: users.is_admin (first account is admin); 3: events.details_at; 4: sources.details_blocked_at
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS users ( id TEXT PRIMARY KEY, handle TEXT NOT NULL UNIQUE COLLATE NOCASE, display_name TEXT NOT NULL, google_sub TEXT UNIQUE, token_hash TEXT UNIQUE, is_admin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL )`,
   `CREATE TABLE IF NOT EXISTS sessions ( token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL )`,
@@ -71,7 +73,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS user_towns ( user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, town_id TEXT NOT NULL REFERENCES towns(id) ON DELETE CASCADE, added_at INTEGER NOT NULL, PRIMARY KEY (user_id, town_id) )`,
   `CREATE TABLE IF NOT EXISTS follows ( follower_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, followee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, PRIMARY KEY (follower_id, followee_id), CHECK (follower_id <> followee_id) )`,
   `CREATE INDEX IF NOT EXISTS idx_follows_followee ON follows(followee_id)`,
-  `CREATE TABLE IF NOT EXISTS sources ( id TEXT PRIMARY KEY, town_id TEXT NOT NULL REFERENCES towns(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, url TEXT NOT NULL, kind TEXT NOT NULL, label TEXT, status TEXT NOT NULL DEFAULT 'ok', last_checked_at INTEGER, last_ok_at INTEGER, last_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, fail_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, UNIQUE (user_id, town_id, url) )`,
+  `CREATE TABLE IF NOT EXISTS sources ( id TEXT PRIMARY KEY, town_id TEXT NOT NULL REFERENCES towns(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, url TEXT NOT NULL, kind TEXT NOT NULL, label TEXT, status TEXT NOT NULL DEFAULT 'ok', last_checked_at INTEGER, last_ok_at INTEGER, last_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, fail_count INTEGER NOT NULL DEFAULT 0, details_blocked_at INTEGER, created_at INTEGER NOT NULL, UNIQUE (user_id, town_id, url) )`,
   `CREATE INDEX IF NOT EXISTS idx_sources_due ON sources(status, last_checked_at)`,
   `CREATE TABLE IF NOT EXISTS events ( id TEXT PRIMARY KEY, town_id TEXT NOT NULL REFERENCES towns(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, source_id TEXT REFERENCES sources(id) ON DELETE CASCADE, external_id TEXT, title TEXT NOT NULL, description TEXT, location TEXT, url TEXT, starts_at INTEGER NOT NULL, ends_at INTEGER, all_day INTEGER NOT NULL DEFAULT 0, visibility TEXT NOT NULL DEFAULT 'public', hidden INTEGER NOT NULL DEFAULT 0, details_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (source_id, external_id) )`,
   `CREATE INDEX IF NOT EXISTS idx_events_town_start ON events(town_id, starts_at)`,
@@ -100,6 +102,7 @@ async function ensureSchema(env) {
   for (const sql of [
     'ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0',   // v2
     'ALTER TABLE events ADD COLUMN details_at INTEGER',                   // v3
+    'ALTER TABLE sources ADD COLUMN details_blocked_at INTEGER',          // v4
   ]) {
     try { await env.DB.prepare(sql).run(); }
     catch (e) { if (!/duplicate column/i.test(String(e?.message || e))) throw e; }
@@ -715,7 +718,7 @@ async function fetchText(url, budget) {
     redirect: 'follow',
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     headers: {
-      'User-Agent': 'Mozilla/5.0 (compatible; HometownHappenings/0.5; community events calendar)',
+      'User-Agent': 'HometownHappenings/0.6 (community events calendar)',
       'Accept': 'text/calendar, application/rss+xml, application/atom+xml, application/xml;q=0.9, text/html;q=0.8, */*;q=0.5',
     },
     cf: { cacheTtl: 300 },
@@ -1130,7 +1133,8 @@ async function enrichFromDetails(events, sourceUrl, tz, budget, known, cap) {
   stats.needed = todo.length;
   const queue = todo.slice(0, cap);
   const worker = async () => {
-    while (queue.length && stats.failed < 3 && budget.left > 2) {
+    // Stop after 3 refusals in a row with nothing read: don't keep knocking.
+    while (queue.length && budget.left > 2 && !(stats.filled === 0 && stats.failed + stats.unrecognized >= 3) && stats.failed < 3) {
       const e = queue.shift();
       stats.tried++;
       stats.sampleUrl ||= e.url;
@@ -1150,6 +1154,8 @@ async function enrichFromDetails(events, sourceUrl, tz, budget, known, cap) {
     }
   };
   await worker();   // one page at a time: gentler on city sites
+  const refused = stats.unrecognized + Object.entries(stats.statuses).filter(([k]) => ['401', '403', '429'].includes(k)).reduce((n, [, v]) => n + v, 0);
+  stats.blocked = stats.filled === 0 && refused >= 2;
   console.log('[details]', sourceUrl, JSON.stringify(stats));
   return stats;
 }
@@ -1201,6 +1207,7 @@ async function readEventDetails(url, tz, budget, stats) {
 // Plain-language summary for the Refresh / Add result.
 function detailsSummary(st) {
   if (!st) return '';
+  if (st.blocked) return DETAILS_BLOCKED_NOTE;
   const bits = [];
   if (st.noLink) bits.push(`${st.noLink} event${st.noLink === 1 ? ' has' : 's have'} no link to an event page`);
   if (st.otherSite) bits.push(`${st.otherSite} link${st.otherSite === 1 ? '' : 's'} to another site, skipped`);
@@ -1447,13 +1454,21 @@ async function refreshSource(env, source, budget = newBudget(FETCH_BUDGET_REQUES
   const result = await checkSource(source.url, tz, 1, budget);
   const t = now();
   if (result.ok) {
+    let blockedAt = source.details_blocked_at || null;
     if (result.kind === 'html') {
-      result.details = await enrichFromDetails(result.events, result.url, tz, budget, await knownDetails(env, source.id), DETAIL_FETCHES_ADD);
-      result.message += detailsSummary(result.details);
+      const known = await knownDetails(env, source.id);
+      const waiting = blockedAt && t - blockedAt < DETAILS_RETRY_MS;
+      // While a site is refusing, only reuse details already saved (no fetches).
+      result.details = await enrichFromDetails(result.events, result.url, tz, budget, known, waiting ? 0 : DETAIL_FETCHES_ADD);
+      if (waiting) result.message += DETAILS_BLOCKED_NOTE;
+      else {
+        result.message += detailsSummary(result.details);
+        blockedAt = result.details.blocked ? t : result.details.filled ? null : blockedAt;
+      }
     }
     await importEvents(env, source, result.events, [env.DB.prepare(
-      `UPDATE sources SET status = 'ok', last_checked_at = ?2, last_ok_at = ?2, last_count = ?3, last_error = NULL, fail_count = 0 WHERE id = ?1`)
-      .bind(source.id, t, result.count)]);
+      `UPDATE sources SET status = 'ok', last_checked_at = ?2, last_ok_at = ?2, last_count = ?3, last_error = NULL, fail_count = 0, details_blocked_at = ?4 WHERE id = ?1`)
+      .bind(source.id, t, result.count, blockedAt)]);
   } else {
     const fails = source.fail_count + 1;
     await env.DB.prepare(
@@ -1466,6 +1481,7 @@ async function refreshSource(env, source, budget = newBudget(FETCH_BUDGET_REQUES
 const sourceOut = s => ({
   id: s.id, townId: s.town_id, townName: s.town_name, url: s.url, kind: s.kind, label: s.label, status: s.status,
   lastCheckedAt: s.last_checked_at, lastOkAt: s.last_ok_at, lastCount: s.last_count, lastError: s.last_error,
+  detailsBlocked: !!s.details_blocked_at,
 });
 
 async function handleSources(request, env, path, me) {
@@ -1511,14 +1527,15 @@ async function handleSources(request, env, path, me) {
     const t = now();
     const source = { id: newId(), town_id: townId, user_id: me.id, url: result.url, kind: result.kind,
       label: clip(body.label, LEN.label) || new URL(result.url).hostname.replace(/^www\./, '') };
-    await env.DB.prepare(
-      `INSERT INTO sources (id, town_id, user_id, url, kind, label, status, last_checked_at, last_ok_at, last_count, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', ?7, ?7, ?8, ?7)`)
-      .bind(source.id, townId, me.id, source.url, source.kind, source.label, t, result.count).run();
     if (result.kind === 'html') {
       publicResult.details = await enrichFromDetails(events, result.url, tz, budget, null, DETAIL_FETCHES_ADD);
       publicResult.message += detailsSummary(publicResult.details);
     }
+    const blockedAt = publicResult.details?.blocked ? t : null;
+    await env.DB.prepare(
+      `INSERT INTO sources (id, town_id, user_id, url, kind, label, status, last_checked_at, last_ok_at, last_count, created_at, details_blocked_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', ?7, ?7, ?8, ?7, ?9)`)
+      .bind(source.id, townId, me.id, source.url, source.kind, source.label, t, result.count, blockedAt).run();
     publicResult.sample = events.slice(0, 5).map(e => ({ title: e.title, startsAt: e.startsAt, allDay: e.allDay, location: e.location }));
     await importEvents(env, source, events);
     return { result: publicResult, source: { ...sourceOut({ ...source, status: 'ok', last_checked_at: t, last_ok_at: t, last_count: result.count }) } };
