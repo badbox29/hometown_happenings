@@ -27,7 +27,7 @@
  * it as `Authorization: Bearer …`.
  */
 
-const APP_VERSION           = '0.5.2';
+const APP_VERSION           = '0.5.3';
 const SESSION_TOUCH_MS      = 60 * 60 * 1000;     // update last_seen at most hourly
 const REPORT_HIDE_THRESHOLD = 3;                  // distinct reporters before auto-hide
 const SOURCE_REFRESH_HOURS  = 12;
@@ -1109,7 +1109,7 @@ function parseDetailPage(text, baseUrl, tz) {
  * reused instead of fetched again.
  */
 async function enrichFromDetails(events, sourceUrl, tz, budget, known, cap) {
-  const stats = { needed: 0, read: 0, filled: 0, unrecognized: 0, failed: 0, statuses: {}, cached: 0, complete: 0, noLink: 0, otherSite: 0, sampleUrl: null };
+  const stats = { needed: 0, tried: 0, read: 0, filled: 0, unrecognized: 0, failed: 0, statuses: {}, cached: 0, complete: 0, noLink: 0, otherSite: 0, sampleUrl: null };
   // Same site, ignoring "www." (a source saved as cantonga.gov still matches www.cantonga.gov links).
   const site = u => new URL(u).hostname.toLowerCase().replace(/^www\./, '');
   let host; try { host = site(sourceUrl); } catch { return stats; }
@@ -1132,11 +1132,10 @@ async function enrichFromDetails(events, sourceUrl, tz, budget, known, cap) {
   const worker = async () => {
     while (queue.length && stats.failed < 3 && budget.left > 2) {
       const e = queue.shift();
+      stats.tried++;
       stats.sampleUrl ||= e.url;
       try {
-        const page = await fetchText(e.url, budget);
-        stats.read++;
-        const d = parseDetailPage(page.text, page.finalUrl, tz);
+        const d = await readEventDetails(e.url, tz, budget, stats);
         if (!d || (!d.location && !d.description)) { stats.unrecognized++; continue; }   // retry next time
         if (!e.location && d.location) e.location = clip(d.location, LEN.location);
         if (d.description && d.description !== e.title && (!e.description || d.description.length > e.description.length)) e.description = clip(d.description, LEN.description);
@@ -1154,6 +1153,44 @@ async function enrichFromDetails(events, sourceUrl, tz, budget, known, cap) {
   return stats;
 }
 
+// An event's details: its own iCal file when the platform has one (Granicus
+// govAccess serves /Home/Components/Calendar/Event/ICalendar?ID=… for every
+// event, generated on the server, so it works even when the HTML page fills
+// in its details with scripts), else the event page itself, else an .ics
+// link found on that page.
+function eventIcalUrl(url) {
+  const m = String(url).match(/^(https?:\/\/[^/]+)\/Home\/Components\/Calendar\/Event\/(\d+)\b/i);
+  return m ? `${m[1]}/Home/Components/Calendar/Event/ICalendar?ID=${m[2]}&IsPublished=True` : null;
+}
+
+function detailsFromIcal(text, tz) {
+  if (!/BEGIN:VEVENT/i.test(text)) return null;
+  const ev = parseIcal(text, tz)[0];
+  return ev ? { title: ev.title, location: tidyLocation(ev.location), description: ev.description || '' } : null;
+}
+
+async function readEventDetails(url, tz, budget, stats) {
+  const has = d => d && (d.location || d.description);
+  const ics = eventIcalUrl(url);
+  if (ics) {
+    try { const r = await fetchText(ics, budget); stats.read++; const d = detailsFromIcal(r.text, tz); if (has(d)) return d; }
+    catch (err) { if (err?.status !== 404) throw err; }
+  }
+  const page = await fetchText(url, budget);
+  stats.read++;
+  const d = parseDetailPage(page.text, page.finalUrl, tz);
+  if (has(d)) return d;
+  // Last try: a calendar file linked from the page ("Add to my calendar").
+  const link = (page.text.match(/href=["']([^"']*(?:ICalendar\?|\.ics\b)[^"']*)["']/i) || [])[1];
+  if (link && budget.left > 2) {
+    try {
+      const u = new URL(decodeEntities(link), page.finalUrl).toString();
+      if (u !== ics) { const r = await fetchText(u, budget); const d2 = detailsFromIcal(r.text, tz); if (has(d2)) return d2; }
+    } catch {}
+  }
+  return d;
+}
+
 // Plain-language summary for the Refresh / Add result.
 function detailsSummary(st) {
   if (!st) return '';
@@ -1164,7 +1201,7 @@ function detailsSummary(st) {
   if (st.cached) bits.push(`${st.cached} already filled in earlier`);
   if (st.unrecognized) bits.push(`${st.unrecognized} event page${st.unrecognized === 1 ? '' : 's'} had no details I could read`);
   if (st.failed) bits.push(`${st.failed} event page${st.failed === 1 ? '' : 's'} couldn't be opened (${Object.entries(st.statuses).map(([k, v]) => `${k}${v > 1 ? ` ×${v}` : ''}`).join(', ')})`);
-  const left = st.needed - st.read - st.failed;
+  const left = st.needed - st.tried;
   if (left > 0) bits.push(`${left} more next refresh`);
   if (!bits.length) bits.push(st.complete ? 'already included in the source' : 'nothing to look up');
   return ` Places & descriptions: ${bits.join('; ')}.`;
