@@ -27,7 +27,7 @@
  * it as `Authorization: Bearer …`.
  */
 
-const APP_VERSION           = '0.1.0';
+const APP_VERSION           = '0.3.0';
 const SESSION_TOUCH_MS      = 60 * 60 * 1000;     // update last_seen at most hourly
 const REPORT_HIDE_THRESHOLD = 3;                  // distinct reporters before auto-hide
 const SOURCE_REFRESH_HOURS  = 12;
@@ -682,7 +682,7 @@ async function handleAdmin(request, env, path, me) {
 
 function assertFetchable(raw) {
   let u;
-  try { u = new URL(String(raw || '').trim().replace(/^webcal:/i, 'https:')); } catch { fail(400, "That doesn't look like a web address"); }
+  try { u = new URL(String(raw || '').trim().replace(/^webcal:/i, 'https:').replace(/&amp;/gi, '&')); } catch { fail(400, "That doesn't look like a web address"); }
   if (!/^https?:$/.test(u.protocol)) fail(400, 'Only http and https addresses are supported');
   if (u.username || u.password) fail(400, 'Addresses with passwords are not supported');
   const h = u.hostname.toLowerCase();
@@ -801,7 +801,9 @@ function icalDate(prop, defaultTz) {
 }
 
 function icalText(v) {
-  return String(v || '').replace(/\\n/gi, '\n').replace(/\\([,;\\])/g, '$1').trim();
+  const t = String(v || '').replace(/\\n/gi, '\n').replace(/\\([,;\\])/g, '$1').trim();
+  // Some CMS exports put HTML and entities (&amp; &rsquo; <br />) in iCal text.
+  return /<[a-z][^>]*>|&[#a-z0-9]+;/i.test(t) ? stripTags(t) : t;
 }
 
 function parseIcal(text, defaultTz) {
@@ -827,11 +829,13 @@ function parseIcal(text, defaultTz) {
 
   const out = [];
   for (const v of events) {
-    if (/^CANCELLED$/i.test(v.STATUS?.value || '')) continue;
+    if (/^CANCELLED$/i.test(v.STATUS?.value || '') || /\((CANCELL?ED|POSTPONED)\)\s*$|^\s*CANCELL?ED\b/i.test(v.SUMMARY?.value || '')) continue;
     const start = icalDate(v.DTSTART, tz0);
     if (!start || !v.SUMMARY) continue;
     let end = icalDate(v.DTEND, tz0);
-    const duration = end ? end.t - start.t : 0;
+    let duration = end ? end.t - start.t : 0;
+    const dm = !end && v.DURATION && v.DURATION.value.match(/^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?$/i);
+    if (dm) duration = ((+dm[1] || 0) * 24 * 60 + (+dm[2] || 0) * 60 + (+dm[3] || 0)) * 60e3;
     const base = {
       title: icalText(v.SUMMARY.value), description: icalText(v.DESCRIPTION?.value), location: icalText(v.LOCATION?.value),
       url: v.URL?.value?.trim() || null, allDay: start.allDay,
@@ -852,6 +856,9 @@ function parseIcal(text, defaultTz) {
 // keeps just its first occurrence.
 function expandRrule(rule, start, exdates, tz) {
   const r = Object.fromEntries(rule.split(';').map(p => p.split('=')).map(([k, v]) => [k.toUpperCase(), v]));
+  // "2nd Monday" written as BYSETPOS=2;BYDAY=MO → BYDAY=2MO
+  if (r.BYSETPOS && r.BYDAY && /^[A-Z]{2}$/.test(r.BYDAY) && /^-?\d$/.test(r.BYSETPOS)) r.BYDAY = r.BYSETPOS + r.BYDAY;
+  if (r.BYDAY) r.BYDAY = r.BYDAY.replace(/^\+/, '');
   const freq = r.FREQ, interval = Math.max(1, +r.INTERVAL || 1);
   const count = r.COUNT ? +r.COUNT : Infinity;
   const until = r.UNTIL ? icalDate({ value: r.UNTIL, params: {} }, tz)?.t ?? Infinity : Infinity;
@@ -1056,6 +1063,8 @@ function discoverFeeds(text, baseUrl) {
     if (href) found.push(href);
   }
   for (const m of text.matchAll(/href=["']((?:webcal:\/\/|https?:\/\/|\/)[^"']+?\.ics(?:\?[^"']*)?)["']/gi)) found.push(m[1]);
+  const revize = revizeCalendarFeed(text, baseUrl);
+  if (revize) found.unshift(revize);
   const out = [];
   for (const h of found) {
     try {
@@ -1067,8 +1076,81 @@ function discoverFeeds(text, baseUrl) {
   return out.sort((a, b) => (/\.ics|ical|calendar/i.test(b) ? 1 : 0) - (/\.ics|ical|calendar/i.test(a) ? 1 : 0)).slice(0, 3);
 }
 
+// ── JSON event feeds ──────────────────────────────────────────────────────
+// FullCalendar-style arrays: [{ title, start, end?, allDay?, rrule?, duration?,
+// desc|description?, location?, url?, id? }]. This is what Revize city sites
+// serve from _assets_/plugins/revizeCalendar/calendar_data_handler.php, where
+// `rrule` is an iCal block ("DTSTART:…\nRRULE:…\nEXDATE:…") and `desc` is
+// URL-encoded HTML. Each record is rewritten as a VEVENT and run through the
+// iCal parser, so repeats, exceptions and time zones work the same way.
+
+function parseJsonFeed(text, baseUrl, tz) {
+  let data;
+  try { data = JSON.parse(text); } catch { return []; }
+  if (!Array.isArray(data)) data = Array.isArray(data?.events) ? data.events : Array.isArray(data?.items) ? data.items : [];
+  const esc = v => String(v ?? '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+  const decode = v => { const t = String(v ?? ''); if (!/%[0-9a-f]{2}/i.test(t)) return t; try { return decodeURIComponent(t.replace(/\+/g, '%20')); } catch { return t; } };
+  // "2026-12-14T19:00:00" (floating) → 20261214T190000; with an offset → UTC …Z.
+  const icalStamp = (v, allDay) => {
+    const str = String(v || '').trim();
+    const m = str.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+    if (!m) return null;
+    if (allDay || !m[4]) return { prop: `;VALUE=DATE:${m[1]}${m[2]}${m[3]}`, allDay: true };
+    if (/(Z|[+-]\d{2}:?\d{2})$/i.test(str)) {
+      const t = Date.parse(str); if (!Number.isFinite(t)) return null;
+      return { prop: ':' + new Date(t).toISOString().replace(/[-:]/g, '').replace(/\.\d+/, ''), allDay: false };
+    }
+    return { prop: `:${m[1]}${m[2]}${m[3]}T${m[4]}${m[5]}${m[6] || '00'}`, allDay: false };
+  };
+  const lines = ['BEGIN:VCALENDAR'];
+  for (const [i, ev] of data.entries()) {
+    if (!ev || typeof ev !== 'object' || !ev.title || !ev.start) continue;
+    const allDay = ev.allDay === true || ev.allDay === 'true' || ev.allDay === 1;
+    const rr = String(ev.rrule || '').split(/\r?\n|\\n/).map(l => l.trim()).filter(Boolean);
+    const rrStart = rr.find(l => /^DTSTART[:;]/i.test(l));
+    const start = icalStamp(ev.start, allDay);
+    if (!start) continue;
+    let url = null; try { url = ev.url ? new URL(String(ev.url), baseUrl).toString() : null; } catch {}
+    lines.push('BEGIN:VEVENT', `UID:json-${esc(ev.id ?? ev.rid ?? i)}`, `SUMMARY:${esc(stripTags(decode(ev.title)))}`);
+    const desc = decode(ev.desc ?? ev.description ?? '');
+    if (desc) lines.push(`DESCRIPTION:${esc(stripTags(desc))}`);
+    if (ev.location) lines.push(`LOCATION:${esc(stripTags(decode(ev.location)))}`);
+    if (url) lines.push(`URL:${url}`);
+    lines.push(rrStart && !allDay ? rrStart.replace(/^DTSTART;?[^:]*:/i, 'DTSTART:') : `DTSTART${start.prop}`);
+    // End: explicit end, else start + duration ("HH:MM") for repeating events.
+    const end = ev.end ? icalStamp(ev.end, allDay) : null;
+    const dur = String(ev.duration || '').match(/^(\d+):(\d{2})/);
+    if (rr.some(l => /^RRULE:/i.test(l)) && dur && !allDay) lines.push(`DURATION:PT${+dur[1]}H${+dur[2]}M`);
+    else if (end && !end.allDay) lines.push(`DTEND${end.prop}`);
+    for (const l of rr) if (/^(RRULE|EXDATE|RDATE)[:;]/i.test(l) && !/^RDATE/i.test(l)) lines.push(l);
+    lines.push('END:VEVENT');
+  }
+  lines.push('END:VCALENDAR');
+  return parseIcal(lines.join('\r\n'), tz);
+}
+
+function looksLikeJsonFeed(text) {
+  const head = text.slice(0, 4000).trimStart();
+  return /^[\[{]/.test(head) && /"title"\s*:/.test(head) && /"start"\s*:/.test(head);
+}
+
+// Revize CMS calendar pages load their events from a data handler. Build its
+// address from the page's RZ settings so the page URL itself works as a source.
+function revizeCalendarFeed(text, baseUrl) {
+  if (!/calendarProps|revizeCalendar|ACTIVE_CALENDAR_IDS/.test(text)) return null;
+  const ws   = (text.match(/RZ\.webspace\s*=\s*['"]([^'"]+)['"]/) || [])[1];
+  const base = (text.match(/RZ\.protocolRelativeRevizeBaseUrl\s*=\s*['"]([^'"]+)['"]/) || [])[1] || '//cms9.revize.com';
+  if (!ws) return null;
+  try {
+    const u = new URL('/_assets_/plugins/revizeCalendar/calendar_data_handler.php', baseUrl);
+    u.search = `webspace=${encodeURIComponent(ws)}&relative_revize_url=${base}&protocol=https:`;
+    return u.toString();
+  } catch { return null; }
+}
+
 function detectKind(text, contentType) {
   const head = text.slice(0, 2000).trimStart();
+  if (/json/.test(contentType) || looksLikeJsonFeed(text)) return 'json';
   if (/text\/calendar/.test(contentType) || /^BEGIN:VCALENDAR/i.test(head)) return 'ical';
   if (/(rss|atom)\+xml/.test(contentType) || /^(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*<(rss|feed|rdf:RDF)\b/i.test(head)) return 'rss';
   if (/xml/.test(contentType) && /<(rss|feed)\b/i.test(head)) return 'rss';
@@ -1106,7 +1188,8 @@ async function checkSource(rawUrl, tz, depth = 0) {
   const kind = detectKind(got.text, got.contentType);
   let raw = [];
   try {
-    raw = kind === 'ical' ? parseIcal(got.text, tz) : kind === 'rss' ? parseFeed(got.text, tz) : parseHtml(got.text, got.finalUrl, tz);
+    raw = kind === 'ical' ? parseIcal(got.text, tz) : kind === 'rss' ? parseFeed(got.text, tz)
+        : kind === 'json' ? parseJsonFeed(got.text, got.finalUrl, tz) : parseHtml(got.text, got.finalUrl, tz);
   } catch (e) { console.error('[source] parse', e); }
 
   // Paginated event lists: follow "Next page" a few times while pages keep
@@ -1137,7 +1220,7 @@ async function checkSource(rawUrl, tz, depth = 0) {
     }
   }
 
-  const kindName = { ical: 'iCal calendar', rss: 'RSS/Atom feed', html: 'web page' }[kind];
+  const kindName = { ical: 'iCal calendar', rss: 'RSS/Atom feed', json: 'calendar data feed', html: 'web page' }[kind];
   let message;
   if (events.length) message = `${kindName}: found ${events.length} upcoming event${events.length === 1 ? '' : 's'}.`;
   else if (past && !events.length) message = `${kindName}: only past events (${past}). Nothing upcoming to import.`;
