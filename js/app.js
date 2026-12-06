@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = '0.1.0';
+const APP_VERSION = '0.3.0';
 
 // ── Helpers ───────────────────────────────────────────────────────
 const $   = id => document.getElementById(id);
@@ -668,7 +668,7 @@ async function loadSources() {
         : `<span class="tag warn">Failing</span>`;
       const checked = s.lastCheckedAt ? `checked ${new Date(s.lastCheckedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : '';
       return `<li data-id="${esc(s.id)}"><div class="main"><b>${esc(s.label)}</b> ${status}
-          <div class="sub">${esc(s.townName)} · ${esc({ ical: 'iCal', rss: 'RSS', html: 'Web page' }[s.kind] || s.kind)} · ${esc(checked)}</div>
+          <div class="sub">${esc(s.townName)} · ${esc({ ical: 'iCal', rss: 'RSS', json: 'Calendar data', html: 'Web page' }[s.kind] || s.kind)} · ${esc(checked)}</div>
           <div class="sub">${esc(s.url)}</div>
           ${s.lastError && s.status !== 'ok' ? `<div class="sub" style="color:var(--accent)">${esc(s.lastError)}</div>` : ''}</div>
         <span><button class="btn small" data-act="refresh">Refresh</button> <button class="linkish danger" data-act="delete">Remove</button></span></li>`;
