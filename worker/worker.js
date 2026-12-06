@@ -27,7 +27,7 @@
  * it as `Authorization: Bearer …`.
  */
 
-const APP_VERSION           = '0.5.3';
+const APP_VERSION           = '0.5.4';
 const SESSION_TOUCH_MS      = 60 * 60 * 1000;     // update last_seen at most hourly
 const REPORT_HIDE_THRESHOLD = 3;                  // distinct reporters before auto-hide
 const SOURCE_REFRESH_HOURS  = 12;
@@ -715,7 +715,7 @@ async function fetchText(url, budget) {
     redirect: 'follow',
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     headers: {
-      'User-Agent': 'HometownHappenings/0.1 (community events calendar; source check)',
+      'User-Agent': 'Mozilla/5.0 (compatible; HometownHappenings/0.5; community events calendar)',
       'Accept': 'text/calendar, application/rss+xml, application/atom+xml, application/xml;q=0.9, text/html;q=0.8, */*;q=0.5',
     },
     cf: { cacheTtl: 300 },
@@ -1134,6 +1134,7 @@ async function enrichFromDetails(events, sourceUrl, tz, budget, known, cap) {
       const e = queue.shift();
       stats.tried++;
       stats.sampleUrl ||= e.url;
+      if (stats.tried > 1) await new Promise(r => setTimeout(r, 250));
       try {
         const d = await readEventDetails(e.url, tz, budget, stats);
         if (!d || (!d.location && !d.description)) { stats.unrecognized++; continue; }   // retry next time
@@ -1148,7 +1149,7 @@ async function enrichFromDetails(events, sourceUrl, tz, budget, known, cap) {
       }
     }
   };
-  await Promise.all([worker(), worker(), worker()]);
+  await worker();   // one page at a time: gentler on city sites
   console.log('[details]', sourceUrl, JSON.stringify(stats));
   return stats;
 }
@@ -1169,6 +1170,11 @@ function detailsFromIcal(text, tz) {
   return ev ? { title: ev.title, location: tidyLocation(ev.location), description: ev.description || '' } : null;
 }
 
+function pageHint(r) {
+  const title = stripTags((r.text.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '').slice(0, 80);
+  return `${r.contentType.split(';')[0] || 'unknown type'}, ${Math.round(r.text.length / 1024)} KB${title ? `, titled "${title}"` : ''}`;
+}
+
 async function readEventDetails(url, tz, budget, stats) {
   const has = d => d && (d.location || d.description);
   const ics = eventIcalUrl(url);
@@ -1180,6 +1186,7 @@ async function readEventDetails(url, tz, budget, stats) {
   stats.read++;
   const d = parseDetailPage(page.text, page.finalUrl, tz);
   if (has(d)) return d;
+  stats.hint ||= `${page.finalUrl !== url ? `redirected to ${page.finalUrl}; ` : ''}${pageHint(page)}`;
   // Last try: a calendar file linked from the page ("Add to my calendar").
   const link = (page.text.match(/href=["']([^"']*(?:ICalendar\?|\.ics\b)[^"']*)["']/i) || [])[1];
   if (link && budget.left > 2) {
@@ -1199,7 +1206,7 @@ function detailsSummary(st) {
   if (st.otherSite) bits.push(`${st.otherSite} link${st.otherSite === 1 ? '' : 's'} to another site, skipped`);
   if (st.filled) bits.push(`filled in ${st.filled} from their event pages`);
   if (st.cached) bits.push(`${st.cached} already filled in earlier`);
-  if (st.unrecognized) bits.push(`${st.unrecognized} event page${st.unrecognized === 1 ? '' : 's'} had no details I could read`);
+  if (st.unrecognized) bits.push(`${st.unrecognized} event page${st.unrecognized === 1 ? '' : 's'} had no details I could read${st.hint ? ` (the site sent: ${st.hint})` : ''}`);
   if (st.failed) bits.push(`${st.failed} event page${st.failed === 1 ? '' : 's'} couldn't be opened (${Object.entries(st.statuses).map(([k, v]) => `${k}${v > 1 ? ` ×${v}` : ''}`).join(', ')})`);
   const left = st.needed - st.tried;
   if (left > 0) bits.push(`${left} more next refresh`);
