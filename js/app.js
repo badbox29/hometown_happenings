@@ -30,6 +30,9 @@ function zoned(y, m, d, h, mi, tz) {
   const t1 = guess - off(guess);
   return guess - off(t1);
 }
+// Same rule as the Worker: an event is over at its end time, or 1 hour after a
+// timed start / end of day for all-day events when it has no end time.
+const effectiveEnd = ev => ev.endsAt || ev.startsAt + (ev.allDay ? 86400e3 : 3600e3);
 const dayKey = (t, tz) => { const p = parts(t, tz); return `${p.y}-${p.m}-${p.d}`; };
 
 const state = {
@@ -289,8 +292,17 @@ async function loadFeed() {
     const q = state.townFilter ? `?town=${encodeURIComponent(state.townFilter)}` : '';
     const { events } = await api.get('/feed' + q);
     state.events = events;
+    state.feedLoadedAt = Date.now();
   } catch (e) { el.innerHTML = `<p class="form-error">${esc(errMsg(e))}</p>`; return; }
 
+  renderFeedList();
+}
+
+// Re-run on a timer too, so events that end while the page is open drop off.
+function renderFeedList() {
+  const el = $('feed');
+  if (!el) return;
+  state.events = state.events.filter(ev => effectiveEnd(ev) >= Date.now());
   if (!state.events.length) {
     el.innerHTML = `<div class="empty"><h3>Nothing on the calendar yet</h3>
       <p>Add a happening, plug in the town's calendar under <a href="#" onclick="go('sources');return false">Sources</a>, or <a href="#" onclick="go('people');return false">follow</a> friends who live nearby.</p></div>`;
@@ -299,7 +311,7 @@ async function loadFeed() {
   const multi = state.towns.length > 1 && !state.townFilter;
   let html = '', lastDay = '';
   for (const ev of state.events) {
-    const startDay = ev.startsAt < Date.now() && (ev.endsAt || 0) > Date.now() ? Date.now() : ev.startsAt;
+    const startDay = ev.startsAt < Date.now() ? Date.now() : ev.startsAt;   // in progress → today
     const k = dayKey(startDay, ev.townTz);
     if (k !== lastDay) {
       const h = fmtDayHead(startDay, ev.townTz);
@@ -738,6 +750,17 @@ function openSettings(tab = 'account') {
 
   if (!d.open) d.showModal();
 }
+
+// Keep the feed current while the page is open: drop ended events every
+// minute, and reload from the Worker every 15 minutes or when the tab comes back.
+setInterval(() => {
+  if (state.view === 'feed' && document.visibilityState === 'visible' && state.events.some(ev => effectiveEnd(ev) < Date.now())) renderFeedList();
+}, 60e3);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && state.view === 'feed' && api.signedIn() && $('feed') &&
+      Date.now() - (state.feedLoadedAt || 0) > 15 * 60e3) loadFeed();
+});
+setInterval(() => { if (state.view === 'feed' && document.visibilityState === 'visible' && api.signedIn() && $('feed')) loadFeed(); }, 15 * 60e3);
 
 window.go = go;
 boot();
