@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#2d5a3d">
+  <title>Hometown Happenings</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232d5a3d'/%3E%3Cpath d='M7 25V14l9-7 9 7v11h-6v-7h-6v7z' fill='%23f6efe0'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,600;6..72,700&family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+  <!-- Google Identity Services. The client ID comes from the Worker (/auth/config). -->
+  <script src="https://accounts.google.com/gsi/client" async
+          onload="window.gisReady=true;window.dispatchEvent(new Event('gis-ready'))"></script>
+
+  <link rel="stylesheet" href="css/styles.css?v=0.1.0">
+</head>
+<body>
+
+<header class="band">
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <div class="kicker" id="kicker">Community calendar</div>
+        <h1>Hometown Happenings</h1>
+      </div>
+      <button class="icon-btn" id="btnSettings" type="button" aria-label="Settings" hidden>
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+      </button>
+    </div>
+    <nav aria-label="Views" id="nav" hidden>
+      <button data-view="feed">Happenings</button>
+      <button data-view="towns">My towns</button>
+      <button data-view="people">People</button>
+      <button data-view="sources">Sources</button>
+    </nav>
+  </div>
+</header>
+
+<div class="banner" id="banner" role="status" hidden></div>
+
+<main class="wrap" id="main"></main>
+
+<!-- Add / edit a happening -->
+<dialog id="dlgEvent" class="sheet">
+  <form id="eventForm" method="dialog">
+    <h2 id="eventFormTitle">Add a happening</h2>
+    <label>Town
+      <select name="townId" required></select>
+    </label>
+    <label>What's happening
+      <input name="title" maxlength="200" required placeholder="Pancake breakfast at the fire hall">
+    </label>
+    <div class="row">
+      <label>Date <input type="date" name="date" required></label>
+      <label class="time">Starts <input type="time" name="start"></label>
+      <label class="time">Ends <input type="time" name="end"></label>
+    </div>
+    <label class="check"><input type="checkbox" name="allDay"> All day</label>
+    <label>Where <input name="location" maxlength="300" placeholder="Optional"></label>
+    <label>Link <input type="url" name="url" maxlength="1000" placeholder="https://… (optional)"></label>
+    <label>Details <textarea name="description" maxlength="4000" rows="3" placeholder="Optional"></textarea></label>
+    <label class="check"><input type="checkbox" name="private"> Only me (don't show to people who follow me)</label>
+    <p class="form-error" id="eventError" hidden></p>
+    <div class="actions">
+      <button type="button" class="btn ghost" data-close>Cancel</button>
+      <button type="submit" class="btn primary" id="eventSave">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Report -->
+<dialog id="dlgReport" class="sheet">
+  <form id="reportForm" method="dialog">
+    <h2>Report this happening</h2>
+    <p class="muted" id="reportWhat"></p>
+    <fieldset class="radios">
+      <label><input type="radio" name="reason" value="spam" checked> Spam or advertising</label>
+      <label><input type="radio" name="reason" value="wrong"> Wrong or made-up details</label>
+      <label><input type="radio" name="reason" value="offensive"> Offensive</label>
+      <label><input type="radio" name="reason" value="other"> Something else</label>
+    </fieldset>
+    <label>Note <input name="note" maxlength="500" placeholder="Optional"></label>
+    <div class="actions">
+      <button type="button" class="btn ghost" data-close>Cancel</button>
+      <button type="submit" class="btn danger">Report</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Settings -->
+<dialog id="dlgSettings" class="sheet">
+  <div class="sheet-body" id="settingsBody"></div>
+</dialog>
+
+<!-- Pick a handle (first Google sign-in) -->
+<dialog id="dlgHandle" class="sheet">
+  <form id="handleForm" method="dialog">
+    <h2>Pick your handle</h2>
+    <p class="muted">Friends find and follow you by this name.</p>
+    <label>Handle <input name="handle" required pattern="[A-Za-z0-9_]{3,24}" maxlength="24" autocapitalize="off" spellcheck="false"></label>
+    <label>Display name <input name="displayName" maxlength="50"></label>
+    <p class="form-error" id="handleError" hidden></p>
+    <div class="actions">
+      <button type="button" class="btn ghost" data-close>Cancel</button>
+      <button type="submit" class="btn primary">Continue</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="js/api.js?v=0.1.0"></script>
+<script src="js/app.js?v=0.1.0"></script>
+</body>
+</html>

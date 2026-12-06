@@ -1,0 +1,181 @@
+# Hometown Happenings
+
+A shared calendar of what's going on around town. Add the towns you care about, post happenings, plug in the town's own calendar, and follow friends: anything they add shows up in your list for every town you've also added.
+
+No build tools, no npm, no framework. Static files on GitHub Pages and a Cloudflare Worker with a D1 database, set up entirely in the Cloudflare dashboard, like [Rounds](https://github.com/badbox29/rounds).
+
+---
+
+## Features
+
+- **Towns**: each town is one shared, canonical record (name + state, e.g. *Springfield, IL*), so "springfield, il" and "Springfield, IL" are the same place. Type a name and existing towns are suggested first. Each town remembers its time zone, and times always show in the town's zone.
+- **Happenings**: title, date, start/end time or all day, place, link, details. Mark one **Only me** to keep it off your followers' lists.
+- **Your list (the feed)**: for each town on your list, your own happenings plus public ones from people you follow, grouped by day. Filter to a single town with the chips at the top. When you and a friend both have the same event (same town, title and start), it shows once with "also @friend".
+- **People**: look people up by handle or name and follow them. Following is one-way and needs no approval (v1). Blocking someone hides their events from you and stops them following you.
+- **Sources**: paste a town calendar's iCal (`.ics` or `webcal://`), RSS/Atom feed or events web page. The app runs a **self-check** right away and tells you whether it worked, with a preview of what it found. Sources that don't produce any upcoming events are **rejected** and not saved. **Just test it** runs the same check without saving. Accepted sources refresh every 12 hours (cron), and imported events count as yours, so they reach your followers too.
+- **Reporting & moderation**: anyone can report someone else's happening. After 3 reports it's hidden from everyone except its author until an admin reviews it. Handles listed in `ADMIN_HANDLES` get a **Reports** tab in Settings (dismiss, hide, delete). Authors can delete their own happenings any time.
+- **Rate limits** on sign-in (per IP) and on searches, posts, follows, source checks and reports (per account).
+- **Light and dark mode** follow the system setting.
+
+### What the self-check understands
+
+| Source | What it reads |
+|---|---|
+| iCal | `VEVENT`s with `TZID`, UTC or all-day times, Windows zone names, `EXDATE`, cancelled events skipped, and common repeats (`DAILY`, `WEEKLY` with `BYDAY`, `MONTHLY` by date or "2nd Tuesday", `YEARLY`) expanded a year ahead |
+| RSS / Atom | Items that carry a real event date: `ev:startdate`, `xCal:dtstart`, CivicPlus `calendarEvent:EventDates`/`EventTimes`, Trumba, LiveWhale, or an "Event date:" line in the text. Plain news feeds (only `pubDate`) are rejected with a hint |
+| Web page | schema.org `Event` in JSON-LD (including `@graph` and subtypes like `MusicEvent`) or microdata. If the page has no events but links to a calendar or feed, the check follows that link and uses it |
+
+A source passes only if it yields at least one event between yesterday and a year out. When a refresh later fails, the source is marked **Failing**; after 10 failures in a row it's **Paused**. Upcoming imported events that disappear from the source are removed on the next refresh.
+
+### Accounts
+
+Same idea as Rounds, minus end-to-end encryption (happenings are meant to be seen by followers):
+
+- **Token**: pick a handle and you get a 128-bit account token. Settings shows it so you can sign in on another device. The Worker only stores a SHA-256 fingerprint of it, so a lost token can't be recovered.
+- **Google**: sign in with Google; first time, you pick a handle.
+
+Either way, each device gets its own session token (stored hashed on the Worker). **Sign out everywhere** drops every session.
+
+---
+
+## File structure
+
+```
+hometown-happenings/
+├── index.html          # App shell and dialogs
+├── css/styles.css      # All styles
+├── js/
+│   ├── api.js          # Worker URL, session storage, fetch wrapper
+│   └── app.js          # Views: happenings, towns, people, sources, settings
+├── worker/
+│   └── worker.js       # Cloudflare Worker: paste into the dashboard (creates its own tables)
+└── README.md
+```
+
+---
+
+## Setup (all in the Cloudflare dashboard)
+
+Everything is done by clicking through [dash.cloudflare.com](https://dash.cloudflare.com). There's no SQL to run and no command line: the Worker creates its database tables the first time it's called.
+
+### Everything you'll set, at a glance
+
+| Where (Worker → Settings) | Type | Name | Value | Needed? |
+|---|---|---|---|---|
+| Bindings | D1 database | `DB` | the `hometown-happenings` database | **Required** |
+| Variables and Secrets | Text | `ALLOWED_ORIGINS` | `https://badbox29.github.io` | **Required** |
+| Variables and Secrets | Text | `ADMIN_HANDLES` | your handle, e.g. `chris` | Recommended (moderation) |
+| Variables and Secrets | Text | `GOOGLE_CLIENT_ID` | your Google OAuth client ID | Optional (Google sign-in) |
+| Triggers → Cron Triggers | Cron | — | `0 * * * *` (every hour) | Recommended (source refresh) |
+
+**No KV namespace is needed.** Everything, including rate limits, lives in the one D1 database. No secrets are needed either: none of the values above are sensitive, so plain Text variables are fine.
+
+### 1. Create the D1 database
+
+1. **Storage & Databases → D1 SQL Database → Create**.
+2. Name it `hometown-happenings` (any name works). Leave location on automatic. **Create**.
+3. That's it. Leave it empty; don't run anything in its Console.
+
+### 2. Create the Worker
+
+1. **Compute (Workers) → Workers & Pages → Create → Create Worker** (start from "Hello World").
+2. Name it, e.g. `hometown-worker`, and **Deploy**.
+3. **Edit code**, delete the sample, paste all of `worker/worker.js`, **Deploy**.
+4. Note the URL at the top, e.g. `https://hometown-worker.your-subdomain.workers.dev`.
+
+### 3. Bind the database
+
+1. Worker → **Settings → Bindings → Add binding → D1 database**.
+2. Variable name **exactly** `DB`. Pick `hometown-happenings`. **Add Binding** (this redeploys).
+
+### 4. Add variables
+
+Worker → **Settings → Variables and Secrets → Add**, type **Text**, one per row of the table above:
+
+- `ALLOWED_ORIGINS`: the site's origin only, no path and no trailing slash. For GitHub Pages that's `https://badbox29.github.io`. Comma-separate extras, e.g. `https://badbox29.github.io,http://localhost:8080` to also test locally.
+- `ADMIN_HANDLES`: the handle(s) you'll sign up with. Admins see a **Reports** tab in Settings and can delete anyone's event. You can add this after creating your account.
+- `GOOGLE_CLIENT_ID` (optional): create an OAuth client of type **Web application** in [Google Cloud Console](https://console.cloud.google.com/apis/credentials) (or reuse Rounds'), add `https://badbox29.github.io` to **Authorized JavaScript origins**. No redirect URIs.
+
+**Deploy** after adding them.
+
+### 5. Add the cron trigger
+
+Worker → **Settings → Trigger Events → Add → Cron Triggers**, enter `0 * * * *`, **Add**. Each hourly run refreshes up to 15 sources that haven't been checked in 12 hours, and deletes events that ended more than 60 days ago. Without it, sources only update when someone presses **Refresh**.
+
+### 6. Check it
+
+Open `https://<your-worker-url>/ping` in a browser. You should see `{"ok":true,"app":"hometown-happenings",…}`. The database tables are created on the first real request (your first sign-up). If something's off, the app shows the Worker's error, e.g. *D1 database not bound* (step 3) or *Origin not allowed* (step 4).
+
+### 7. Publish the site
+
+1. Push this repo to GitHub, then repo **Settings → Pages** → deploy from `main`, root folder.
+2. Open `https://badbox29.github.io/<repo>/`, paste your Worker URL, and create your account. The Worker URL is stored only in that browser; it isn't built into the code.
+
+### Updating
+
+Paste the new `worker/worker.js` over the old one and **Deploy**. Bindings, variables and data stay. If a new version adds tables or columns, the Worker adds them itself on the next request.
+
+## Data model
+
+All in one D1 database. The `SCHEMA` list at the top of `worker/worker.js` defines the tables, and the Worker creates them itself (tracked by `SCHEMA_VERSION` in the `meta` table). Times are Unix milliseconds.
+
+| Table | Purpose |
+|---|---|
+| `users` | handle (unique, case-insensitive), display name, Google `sub` or account-token fingerprint |
+| `sessions` | one row per signed-in device, keyed by the session token's SHA-256 |
+| `towns` | canonical towns: `slug` (`springfield-il-us`) is the dedupe key; optional IANA `timezone` |
+| `user_towns` | towns on each user's list |
+| `follows` | follower → followee (one-way) |
+| `events` | town, author, optional `source_id` + `external_id` (for re-import upserts), times, `visibility` (`public`/`private`), `hidden` |
+| `sources` | user-added URLs per town, with kind, status, last result and failure count |
+| `reports` | one per (event, reporter); open/resolved |
+| `blocks` | blocker → blocked |
+| `rate_limits` | fixed-window counters |
+| `meta` | schema version |
+
+**The feed rule:** an event shows in your list when its town is on your list **and** either you added it, or it's public, not hidden, and added by someone you follow whom you haven't blocked.
+
+## Worker routes
+
+All routes except `/`, `/ping` and `/auth/*` need `Authorization: Bearer <session>`.
+
+| Method | Route | Description |
+|---|---|---|
+| `GET` | `/`, `/ping` | Health check |
+| `GET` | `/auth/config` | Google client ID |
+| `POST` | `/auth/token/register` | `{handle, displayName}` → account token + session |
+| `POST` | `/auth/token/signin` | `{accountToken}` → session |
+| `POST` | `/auth/google` | `{idToken, handle?, displayName?}` → session, or `{needsHandle}` |
+| `POST` | `/auth/signout`, `/auth/signout-all` | End this / every session |
+| `GET` `PATCH` `DELETE` | `/me` | Profile; change display name; delete account |
+| `GET` | `/me/following`, `/me/followers` | Lists |
+| `GET` | `/users/search?q=` | Look up by handle or name |
+| `GET` | `/users/:handle` | Profile with follow state |
+| `POST` `DELETE` | `/users/:handle/follow` | Follow / unfollow |
+| `POST` `DELETE` | `/users/:handle/block` | Block / unblock |
+| `GET` | `/towns/search?q=name[, ST]` | Find canonical towns |
+| `GET` `POST` | `/me/towns` | My towns; add `{townId}` or `{name, region, timezone}` |
+| `DELETE` | `/me/towns/:id` | Remove from my list |
+| `GET` | `/feed?town=&from=&to=` | My list (default: now → 60 days) |
+| `GET` | `/me/events` | My hand-entered upcoming events |
+| `POST` | `/events` | Add a happening |
+| `PATCH` `DELETE` | `/events/:id` | Edit / delete (author; admins can delete) |
+| `POST` | `/events/:id/report` | `{reason, note}` |
+| `POST` | `/sources/check` | Self-check only: `{url, townId}` → result |
+| `POST` | `/sources` | Self-check, then save and import; `422` with the result if rejected |
+| `GET` | `/me/sources` | My sources |
+| `POST` | `/sources/:id/refresh` | Re-run now |
+| `DELETE` | `/sources/:id` | Remove (and its imported events) |
+| `GET` | `/admin/reports` | Open reports (admins) |
+| `POST` | `/admin/events/:id` | `{action: dismiss | hide | delete}` (admins) |
+
+## Security notes
+
+- CORS is locked to `ALLOWED_ORIGINS`.
+- Source fetching only allows public `http(s)` hostnames on standard ports (no IP literals, `localhost` or `.local`), follows redirects, times out after 10 s and stops reading at 3 MB.
+- Imported text is stored as plain text and HTML-escaped when shown; event links must be `http(s)`.
+- Account tokens and session tokens are stored as SHA-256 fingerprints only.
+
+## Not in v1 (ideas for later)
+
+Follow requests / private accounts, email magic-link sign-in (needs an email provider), town geocoding (lat/long, nearby towns), per-event comments or RSVPs, scraping pages that don't publish structured events, and an iCal export of your own list.
