@@ -12,7 +12,8 @@
  * Environment variables (Settings → Variables):
  *   ALLOWED_ORIGINS    — Comma-separated origins, e.g. https://badbox29.github.io
  *   GOOGLE_CLIENT_ID   — Google OAuth client ID (only for Google sign-in)
- *   ADMIN_HANDLES      — Comma-separated handles that can moderate reports
+ *   ADMIN_HANDLES      — Optional. Extra handles that can moderate reports
+ *                        (the first account created is always an admin)
  *
  * Cron trigger (recommended): "0 * * * *" refreshes sources whose
  * last check is older than SOURCE_REFRESH_HOURS and prunes old data.
@@ -55,9 +56,9 @@ const LEN = { title: 200, description: 4000, location: 300, url: 1000, displayNa
 // repeat) and records SCHEMA_VERSION in the meta table. To change the schema
 // later, add statements here and bump SCHEMA_VERSION.
 
-const SCHEMA_VERSION = '1';
+const SCHEMA_VERSION = '2';   // 2: users.is_admin (first account is admin)
 const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS users ( id TEXT PRIMARY KEY, handle TEXT NOT NULL UNIQUE COLLATE NOCASE, display_name TEXT NOT NULL, google_sub TEXT UNIQUE, token_hash TEXT UNIQUE, created_at INTEGER NOT NULL )`,
+  `CREATE TABLE IF NOT EXISTS users ( id TEXT PRIMARY KEY, handle TEXT NOT NULL UNIQUE COLLATE NOCASE, display_name TEXT NOT NULL, google_sub TEXT UNIQUE, token_hash TEXT UNIQUE, is_admin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL )`,
   `CREATE TABLE IF NOT EXISTS sessions ( token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL )`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
   `CREATE TABLE IF NOT EXISTS towns ( id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, region TEXT NOT NULL, country TEXT NOT NULL DEFAULT 'US', timezone TEXT, created_by TEXT REFERENCES users(id) ON DELETE SET NULL, created_at INTEGER NOT NULL )`,
@@ -86,6 +87,15 @@ async function ensureSchema(env) {
   } catch { /* meta table doesn't exist yet */ }
   await env.DB.batch([
     ...SCHEMA.map(s => env.DB.prepare(s)),
+  ]);
+  // v2: databases created by v1 lack users.is_admin. ADD COLUMN has no IF NOT
+  // EXISTS, so ignore the "duplicate column" error on databases that have it.
+  try { await env.DB.prepare('ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0').run(); }
+  catch (e) { if (!/duplicate column/i.test(String(e?.message || e))) throw e; }
+  await env.DB.batch([
+    // If there are accounts but no admin yet, the oldest one becomes admin.
+    env.DB.prepare(`UPDATE users SET is_admin = 1 WHERE id = (SELECT id FROM users ORDER BY created_at LIMIT 1)
+                    AND NOT EXISTS (SELECT 1 FROM users WHERE is_admin = 1)`),
     env.DB.prepare(`INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
                     ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(SCHEMA_VERSION),
   ]);
@@ -178,14 +188,17 @@ async function rateLimit(env, bucket, who) {
 
 // ── Sessions ──────────────────────────────────────────────────────────────
 
+// Admins: the first account ever created (users.is_admin), plus any handles
+// in the optional ADMIN_HANDLES variable.
 function adminHandles(env) {
   return (env.ADMIN_HANDLES || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 }
+const isAdminUser = (u, env) => !!u.is_admin || adminHandles(env).includes(String(u.handle).toLowerCase());
 
 function publicUser(u, env) {
   if (!u) return null;
   const out = { id: u.id, handle: u.handle, displayName: u.display_name };
-  if (env) out.isAdmin = adminHandles(env).includes(String(u.handle).toLowerCase());
+  if (env) out.isAdmin = isAdminUser(u, env);
   return out;
 }
 
@@ -210,7 +223,7 @@ async function currentUser(request, env, required = true) {
     await env.DB.prepare('UPDATE sessions SET last_seen_at = ?2 WHERE token_hash = ?1').bind(hash, now()).run();
   }
   row.sessionHash = hash;
-  row.isAdmin = adminHandles(env).includes(row.handle.toLowerCase());
+  row.isAdmin = isAdminUser(row, env);
   return row;
 }
 
@@ -231,7 +244,9 @@ async function insertUser(env, fields) {
   const id = newId();
   try {
     await env.DB.prepare(
-      'INSERT INTO users (id, handle, display_name, google_sub, token_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)')
+      // One statement, so two sign-ups at the same moment can't both become admin.
+      `INSERT INTO users (id, handle, display_name, google_sub, token_hash, created_at, is_admin)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, NOT EXISTS (SELECT 1 FROM users)`)
       .bind(id, fields.handle, fields.displayName, fields.googleSub || null, fields.tokenHash || null, now()).run();
   } catch (e) {
     if (/UNIQUE/i.test(String(e))) fail(409, 'That handle is taken');
@@ -629,7 +644,7 @@ async function handleEvents(request, env, path, url, me) {
   return undefined;
 }
 
-// ── Moderation (ADMIN_HANDLES) ────────────────────────────────────────────
+// ── Moderation (admins) ───────────────────────────────────────────────────
 
 async function handleAdmin(request, env, path, me) {
   if (!me.isAdmin) fail(403, 'Admins only');
