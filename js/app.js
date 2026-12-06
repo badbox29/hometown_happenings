@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = '0.3.0';
+const APP_VERSION = '0.4.0';
 
 // ── Helpers ───────────────────────────────────────────────────────
 const $   = id => document.getElementById(id);
@@ -77,6 +77,8 @@ async function withBusy(btn, fn) {
 // ── Boot ──────────────────────────────────────────────────────────
 async function boot() {
   document.querySelectorAll('dialog [data-close]').forEach(b => b.addEventListener('click', () => b.closest('dialog').close()));
+  // Tapping the dimmed backdrop closes a dialog.
+  document.querySelectorAll('dialog').forEach(d => d.addEventListener('click', e => { if (e.target === d) d.close(); }));
   $('nav').addEventListener('click', e => { const b = e.target.closest('button[data-view]'); if (b) go(b.dataset.view); });
   $('btnSettings').addEventListener('click', openSettings);
   $('eventForm').addEventListener('submit', saveEvent);
@@ -327,6 +329,7 @@ function renderFeedList() {
   }
   el.innerHTML = html;
   el.onclick = onFeedClick;
+  el.onkeydown = e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.event')) { e.preventDefault(); onFeedClick(e); } };
 }
 
 const TOWN_PREVIEW = 5;   // events shown per town in the All-towns view
@@ -356,12 +359,12 @@ function eventCard(ev, showTown, today) {
     ev.hidden ? '<span class="tag warn">Hidden after reports</span>' : '',
     ev.sourceId ? `<span class="tag" title="Imported">via ${esc(ev.sourceLabel || 'source')}</span>` : '',
   ].join('');
-  return `<article class="event${today ? ' today' : ''}${ev.hidden ? ' hidden-ev' : ''}" data-id="${esc(ev.id)}">
+  return `<article class="event${today ? ' today' : ''}${ev.hidden ? ' hidden-ev' : ''}" data-id="${esc(ev.id)}" data-act="open" tabindex="0" role="button" aria-label="${esc(ev.title)}, details">
     <div class="when">${when}${until}</div>
     <div>
-      <h4 class="title">${ev.url ? `<a href="${esc(ev.url)}" target="_blank" rel="noopener noreferrer">${esc(ev.title)}</a>` : esc(ev.title)}</h4>
+      <h4 class="title">${esc(ev.title)}</h4>
       <div class="meta">${ev.location ? `<span>📍 ${esc(ev.location)}</span>` : ''}${showTown ? `<span>${esc(ev.townName)}</span>` : ''}${tags}</div>
-      ${ev.description ? `<div class="desc" data-act="expand">${esc(ev.description)}</div>` : ''}
+      ${ev.description ? `<div class="desc">${esc(ev.description)}</div>` : ''}
     </div>
     <div class="foot">
       <span class="who">Added by ${by}${also}</span>
@@ -380,8 +383,11 @@ async function onFeedClick(e) {
   }
   const btn = e.target.closest('[data-act]'); if (!btn) return;
   const card = btn.closest('.event'); const ev = state.events.find(x => x.id === card.dataset.id); if (!ev) return;
-  const act = btn.dataset.act;
-  if (act === 'expand') return btn.classList.toggle('open');
+  eventAction(btn.dataset.act, ev);
+}
+
+async function eventAction(act, ev) {
+  if (act === 'open') return openDetail(ev);
   if (act === 'edit') return openEventForm(ev);
   if (act === 'report') {
     state.reporting = ev; $('reportForm').reset();
@@ -393,6 +399,51 @@ async function onFeedClick(e) {
     if (!confirm(msg)) return;
     try { await api.del('/events/' + ev.id); toast('Deleted'); loadFeed(); } catch (err) { toast(errMsg(err)); }
   }
+}
+
+// ── Detail modal ──────────────────────────────────────────────────
+function fmtWhen(ev) {
+  const tz = ev.townTz || undefined;
+  const opt = (o) => { try { return { ...o, timeZone: tz }; } catch { return o; } };
+  const day = t => new Date(t).toLocaleDateString([], opt({ weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }));
+  if (ev.allDay) {
+    const lastDay = ev.endsAt ? ev.endsAt - 1 : ev.startsAt;
+    return dayKey(lastDay, ev.townTz) !== dayKey(ev.startsAt, ev.townTz) ? `${day(ev.startsAt)} to ${day(lastDay)}, all day` : `${day(ev.startsAt)}, all day`;
+  }
+  const end = ev.endsAt ? (dayKey(ev.endsAt, ev.townTz) === dayKey(ev.startsAt, ev.townTz) ? ` to ${fmtTime(ev.endsAt, ev.townTz)}` : ` to ${day(ev.endsAt)}, ${fmtTime(ev.endsAt, ev.townTz)}`) : '';
+  return `${day(ev.startsAt)}<br>${fmtTime(ev.startsAt, ev.townTz)}${end}`;
+}
+
+function openDetail(ev) {
+  const d = $('dlgDetail');
+  const by = ev.mine ? 'you' : `${esc(ev.author.displayName)} (@${esc(ev.author.handle)})`;
+  const also = ev.alsoFrom?.length ? `<div class="muted">Also added by ${ev.alsoFrom.map(a => '@' + esc(a.handle)).join(', ')}</div>` : '';
+  const map = ev.location ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(ev.location + ', ' + ev.townName)}` : '';
+  let host = ''; try { host = ev.url ? new URL(ev.url).hostname.replace(/^www\./, '') : ''; } catch {}
+  $('detailBody').innerHTML = `
+    <div class="detail-head">
+      <h2>${esc(ev.title)}</h2>
+      <button class="icon-btn" style="color:var(--ink)" type="button" data-close aria-label="Close">✕</button>
+    </div>
+    <dl class="detail-list">
+      <dt>When</dt><dd>${fmtWhen(ev)}</dd>
+      <dt>Town</dt><dd>${esc(ev.townName)}</dd>
+      ${ev.location ? `<dt>Where</dt><dd>${esc(ev.location)} <a class="map-link" href="${esc(map)}" target="_blank" rel="noopener noreferrer">Map</a></dd>` : ''}
+      <dt>Added by</dt><dd>${by}${also}</dd>
+      ${ev.sourceId ? `<dt>Source</dt><dd>${esc(ev.sourceLabel || 'Imported')}${host ? ` <span class="muted">· ${esc(host)}</span>` : ''}</dd>` : ''}
+    </dl>
+    <div class="tags">${ev.visibility === 'private' ? '<span class="tag">Only me</span>' : ''}${ev.hidden ? '<span class="tag warn">Hidden after reports</span>' : ''}</div>
+    ${ev.description ? `<div class="detail-desc">${esc(ev.description)}</div>` : ''}
+    <div class="actions detail-actions">
+      ${ev.mine
+        ? `${ev.sourceId ? '' : '<button class="btn ghost small" type="button" data-act="edit">Edit</button>'}<button class="btn ghost small" type="button" data-act="delete">Delete</button>`
+        : '<button class="btn ghost small" type="button" data-act="report">Report</button>'}
+      <span class="spacer"></span>
+      ${ev.url ? `<a class="btn primary" href="${esc(ev.url)}" target="_blank" rel="noopener noreferrer">Open from source ↗</a>` : ''}
+    </div>`;
+  $('detailBody').querySelector('[data-close]').onclick = () => d.close();
+  $('detailBody').querySelectorAll('[data-act]').forEach(b => b.onclick = () => { d.close(); eventAction(b.dataset.act, ev); });
+  d.showModal();
 }
 
 // ── Add / edit ────────────────────────────────────────────────────
