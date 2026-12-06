@@ -170,3 +170,16 @@ dialog::backdrop { background: rgba(20, 25, 15, .45); }
   .event .foot { grid-column: 1; }
   .event .when { display: flex; gap: 8px; align-items: baseline; }
 }
+
+/* ── All-towns view: one section per town ───────────────────── */
+.town-group { margin: 8px 0 28px; }
+.town-head {
+  position: sticky; top: 0; z-index: 2; display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  background: var(--bg); padding: 12px 0 6px; border-bottom: 2px solid var(--band); margin-bottom: 4px;
+}
+.town-head h2 { margin: 0; font-size: 22px; }
+.town-head .muted { font-size: 14px; font-weight: 600; white-space: nowrap; }
+.town-group .day { margin-top: 14px; }
+.town-group .day h3 { font-size: 17px; }
+.town-empty { margin: 10px 0 0; }
+.town-more { margin-top: 6px; }
