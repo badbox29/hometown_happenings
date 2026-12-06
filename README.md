@@ -10,10 +10,11 @@ No build tools, no npm, no framework. Static files on GitHub Pages and a Cloudfl
 
 - **Towns**: each town is one shared, canonical record (name + state, e.g. *Springfield, IL*), so "springfield, il" and "Springfield, IL" are the same place. Type a name and existing towns are suggested first. Each town remembers its time zone, and times always show in the town's zone.
 - **Happenings**: title, date, start/end time or all day, place, link, details. Mark one **Only me** to keep it off your followers' lists.
-- **Your list (the feed)**: for each town on your list, your own happenings plus public ones from people you follow, grouped by day. Filter to a single town with the chips at the top. When you and a friend both have the same event (same town, title and start), it shows once with "also @friend".
+- **Your list (the feed)**: for each town on your list, your own happenings plus public ones from people you follow, grouped by day. Events drop off once they've ended: at their end time, or 1 hour after the start when there's no end time (end of day for all-day events). An open page tidies itself every minute and reloads every 15 minutes. With more than one town, **All my towns** shows a section per town (its next 5 events, then **See all** to open that town). The chips at the top switch to a single town's full list. When you and a friend both have the same event (same town, title and start), it shows once with "also @friend".
+- **Details**: tap a happening to open its details (full date and time, town, place with a map link, description, who added it, source) without leaving the app. **Open from source** jumps to the original page when there is one.
 - **People**: look people up by handle or name and follow them. Following is one-way and needs no approval (v1). Blocking someone hides their events from you and stops them following you.
 - **Sources**: paste a town calendar's iCal (`.ics` or `webcal://`), RSS/Atom feed or events web page. The app runs a **self-check** right away and tells you whether it worked, with a preview of what it found. Sources that don't produce any upcoming events are **rejected** and not saved. **Just test it** runs the same check without saving. Accepted sources refresh every 12 hours (cron), and imported events count as yours, so they reach your followers too.
-- **Reporting & moderation**: anyone can report someone else's happening. After 3 reports it's hidden from everyone except its author until an admin reviews it. Handles listed in `ADMIN_HANDLES` get a **Reports** tab in Settings (dismiss, hide, delete). Authors can delete their own happenings any time.
+- **Reporting & moderation**: anyone can report someone else's happening. After 3 reports it's hidden from everyone except its author until an admin reviews it. The **first account created** on a Worker is the admin (plus any handles in the optional `ADMIN_HANDLES` variable). Admins get a **Reports** tab in Settings (dismiss, hide, delete). Authors can delete their own happenings any time.
 - **Rate limits** on sign-in (per IP) and on searches, posts, follows, source checks and reports (per account).
 - **Light and dark mode** follow the system setting.
 
@@ -23,9 +24,10 @@ No build tools, no npm, no framework. Static files on GitHub Pages and a Cloudfl
 |---|---|
 | iCal | `VEVENT`s with `TZID`, UTC or all-day times, Windows zone names, `EXDATE`, cancelled events skipped, and common repeats (`DAILY`, `WEEKLY` with `BYDAY`, `MONTHLY` by date or "2nd Tuesday", `YEARLY`) expanded a year ahead |
 | RSS / Atom | Items that carry a real event date: `ev:startdate`, `xCal:dtstart`, CivicPlus `calendarEvent:EventDates`/`EventTimes`, Trumba, LiveWhale, or an "Event date:" line in the text. Plain news feeds (only `pubDate`) are rejected with a hint |
-| Web page | schema.org `Event` in JSON-LD (including `@graph` and subtypes like `MusicEvent`) or microdata. If the page has no events but links to a calendar or feed, the check follows that link and uses it |
+| JSON feed | FullCalendar-style event arrays (`title`, `start`, `end`, `allDay`, `rrule`, `duration`). Revize city sites (e.g. Woodstock, GA): paste the calendar page (`…/calendar.php`) and the check finds the site's `revizeCalendar/calendar_data_handler.php` feed itself, including repeating meetings and skipped dates |
+| Web page | schema.org `Event` in JSON-LD (including `@graph` and subtypes like `MusicEvent`), or microdata (schema.org or the older data-vocabulary.org, which Granicus govAccess city sites use, e.g. Canton, GA's events list). Paginated lists are followed through "Next page" (up to 6 pages). If the page has no events but links to a calendar or feed, the check follows that link and uses it |
 
-A source passes only if it yields at least one event between yesterday and a year out. When a refresh later fails, the source is marked **Failing**; after 10 failures in a row it's **Paused**. Upcoming imported events that disappear from the source are removed on the next refresh.
+A source passes only if it yields at least one event that hasn't ended yet and starts within a year (same "ended" rule as the feed). When a refresh later fails, the source is marked **Failing**; after 10 failures in a row it's **Paused**. Upcoming imported events that disappear from the source are removed on the next refresh.
 
 ### Accounts
 
@@ -64,7 +66,7 @@ Everything is done by clicking through [dash.cloudflare.com](https://dash.cloudf
 |---|---|---|---|---|
 | Bindings | D1 database | `DB` | the `hometown-happenings` database | **Required** |
 | Variables and Secrets | Text | `ALLOWED_ORIGINS` | `https://badbox29.github.io` | **Required** |
-| Variables and Secrets | Text | `ADMIN_HANDLES` | your handle, e.g. `chris` | Recommended (moderation) |
+| Variables and Secrets | Text | `ADMIN_HANDLES` | extra admin handles, comma-separated | Optional (the first account is already admin) |
 | Variables and Secrets | Text | `GOOGLE_CLIENT_ID` | your Google OAuth client ID | Optional (Google sign-in) |
 | Triggers → Cron Triggers | Cron | — | `0 * * * *` (every hour) | Recommended (source refresh) |
 
@@ -93,7 +95,7 @@ Everything is done by clicking through [dash.cloudflare.com](https://dash.cloudf
 Worker → **Settings → Variables and Secrets → Add**, type **Text**, one per row of the table above:
 
 - `ALLOWED_ORIGINS`: the site's origin only, no path and no trailing slash. For GitHub Pages that's `https://badbox29.github.io`. Comma-separate extras, e.g. `https://badbox29.github.io,http://localhost:8080` to also test locally.
-- `ADMIN_HANDLES`: the handle(s) you'll sign up with. Admins see a **Reports** tab in Settings and can delete anyone's event. You can add this after creating your account.
+- `ADMIN_HANDLES` (optional): you don't need this. The first account created is the admin automatically. Use it only to make *other* people admins too, e.g. `jamie,pat`. Admins see a **Reports** tab in Settings and can delete anyone's event.
 - `GOOGLE_CLIENT_ID` (optional): create an OAuth client of type **Web application** in [Google Cloud Console](https://console.cloud.google.com/apis/credentials) (or reuse Rounds'), add `https://badbox29.github.io` to **Authorized JavaScript origins**. No redirect URIs.
 
 **Deploy** after adding them.
@@ -111,7 +113,12 @@ Open `https://<your-worker-url>/ping` in a browser. You should see `{"ok":true,"
 1. Push this repo to GitHub, then repo **Settings → Pages** → deploy from `main`, root folder.
 2. Open `https://badbox29.github.io/<repo>/`, paste your Worker URL, and create your account. The Worker URL is stored only in that browser; it isn't built into the code.
 
+> **Sign up first, right after deploying.** The first account created becomes the admin, so create yours before sharing the site with anyone.
+
 ### Updating
+
+**Site files:** `index.html` loads `css/styles.css?v=…` and `js/*.js?v=…`. Every release bumps that version, so always upload `index.html` along with changed CSS/JS, or browsers keep the old cached copies.
+
 
 Paste the new `worker/worker.js` over the old one and **Deploy**. Bindings, variables and data stay. If a new version adds tables or columns, the Worker adds them itself on the next request.
 
@@ -121,7 +128,7 @@ All in one D1 database. The `SCHEMA` list at the top of `worker/worker.js` defin
 
 | Table | Purpose |
 |---|---|
-| `users` | handle (unique, case-insensitive), display name, Google `sub` or account-token fingerprint |
+| `users` | handle (unique, case-insensitive), display name, Google `sub` or account-token fingerprint, `is_admin` (set on the first account) |
 | `sessions` | one row per signed-in device, keyed by the session token's SHA-256 |
 | `towns` | canonical towns: `slug` (`springfield-il-us`) is the dedupe key; optional IANA `timezone` |
 | `user_towns` | towns on each user's list |
