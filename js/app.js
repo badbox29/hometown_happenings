@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = '0.4.0';
+const APP_VERSION = '0.5.1';
 
 // ── Helpers ───────────────────────────────────────────────────────
 const $   = id => document.getElementById(id);
@@ -733,7 +733,14 @@ async function loadSources() {
       try { await api.del('/sources/' + id); toast('Source removed'); loadSources(); } catch (x) { toast(errMsg(x)); }
     } else {
       await withBusy(b, async () => {
-        try { const { result } = await api.post(`/sources/${id}/refresh`); toast(result.ok ? `Refreshed: ${result.count} upcoming` : result.message); loadSources(); }
+        try {
+          const { result } = await api.post(`/sources/${id}/refresh`);
+          loadSources().then(() => {
+            const row = $('sourceList').querySelector(`li[data-id="${CSS.escape(id)}"] .main`);
+            if (row) row.insertAdjacentHTML('beforeend', `<div class="check-result ${result.ok ? 'ok' : 'bad'}" style="font-size:14px">${esc(result.ok ? 'Refreshed. ' : '')}${esc(result.message)}</div>`);
+          });
+          toast(result.ok ? `Refreshed: ${result.count} upcoming` : 'Refresh failed');
+        }
         catch (x) { toast(errMsg(x)); }
       });
     }
