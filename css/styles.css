@@ -2,20 +2,136 @@
    awning, cream index cards, a red pushpin for anything happening today.
    Newsreader for headlines (small-town paper), Public Sans for everything else. */
 
+/* ── Colourways ─────────────────────────────────────────────────
+   Every scheme is three tones: a deep BAND (header, primary buttons), a light
+   PAGE (paper, rules and text are tinted from it) and one ACCENT.
+     --band, --band-ink, --band-accent   header band, its text, accent on the band
+     --bg, --paper, --soft, --line       page ground, cards, wells, rules
+     --ink, --muted                      text
+     --fill, --on-fill                   accent as a fill (pushpin, selected chip)
+     --accent                            accent as text on the page ("Today")
+     --link                              times, links, focus (= --accent unless set)
+   Schemes are plain [data-scheme] selectors so a preview card can wear one.
+   Car colourways are borrowed from the sister app Recall. */
+
+/* ── Summer (default) — Forest awning, Cream cards, Tomato pushpin ── */
+:root, [data-scheme=summer] {
+  --band:  light-dark(#2d5a3d, #1f3f2a);   --band-ink: #f6efe0;
+  --bg:    light-dark(#f3ede0, #12170f);   --paper: light-dark(#fffdf7, #1b2217);
+  --soft:  light-dark(#f8f3e8, #222b1d);   --line:  light-dark(#e2d9c5, #2d3826);
+  --ink:   light-dark(#1f2a1c, #ebe8dc);   --muted: light-dark(#62705d, #a2ad9a);
+  --band-accent: #f6efe0; --fill: light-dark(#b8442f, #f08a73); --on-fill: light-dark(#ffffff, #1f2a1c);
+  --accent: light-dark(#b8442f, #f08a73);
+}
+/* Shared by every scheme (each card and the root re-resolve these). */
+:root, [data-scheme] {
+  --link: var(--accent);
+  --tab-line: linear-gradient(var(--band-accent), var(--band-accent));
+}
+:root, [data-scheme=summer] { --link: light-dark(#2d6a45, #84cc9c); }
+/* Primary buttons and avatars wear the band. The car bands go near-black
+   after dark, so there they switch to the accent fill to stay visible. */
+:root, [data-scheme] { --primary: var(--band); --on-primary: var(--band-ink); }
+[data-scheme]:not([data-scheme=summer]):not([data-scheme=autumn]) {
+  --primary: light-dark(var(--band), var(--fill)); --on-primary: light-dark(var(--band-ink), var(--on-fill));
+}
 :root {
   color-scheme: light dark;
-  --bg:     light-dark(#f3ede0, #12170f);
-  --paper:  light-dark(#fffdf7, #1b2217);
-  --ink:    light-dark(#1f2a1c, #ebe8dc);
-  --muted:  light-dark(#62705d, #a2ad9a);
-  --line:   light-dark(#e2d9c5, #2d3826);
-  --band:   light-dark(#2d5a3d, #1f3f2a);
-  --accent: light-dark(#b8442f, #f08a73);
-  --amber:  light-dark(#9a6b12, #e5bb62);
-  --green:  light-dark(#2d6a45, #84cc9c);
-  --soft:   light-dark(#f8f3e8, #222b1d);
+  --red:    light-dark(#b8442f, #f08a73);   /* danger, warnings */
+  --amber:  light-dark(#9a6b12, #e5bb62);   /* notice banner */
+  --green:  light-dark(#2d6a45, #84cc9c);   /* "ok" ticks */
   --r-sm: 8px; --r-md: 12px;
   --head: "Newsreader", Georgia, serif;
+}
+/* An explicit Light / Dark choice wins; Auto follows the device. light-dark()
+   resolves where a colour is used, so setting it on body covers the app. */
+:root[data-mode=light], :root[data-mode=light] body { color-scheme: light !important; }
+:root[data-mode=dark],  :root[data-mode=dark]  body { color-scheme: dark !important; }
+
+/* ── Autumn — Maple band, Oat page, Harvest Gold ── */
+[data-scheme=autumn] {
+  --band:  light-dark(#7a3419, #4a2112);   --band-ink: #fbefe0;
+  --bg:    light-dark(#f5ebdc, #17110d);   --paper: light-dark(#fffaf2, #211812);
+  --soft:  light-dark(#f9f1e4, #2a1f17);   --line:  light-dark(#e6d6bf, #3a2b20);
+  --ink:   light-dark(#2b1d14, #efe4d6);   --muted: light-dark(#77634f, #b5a491);
+  --band-accent: #f2b33d; --fill: light-dark(#e0a526, #e8b23a); --on-fill: #2b1d14;
+  --accent: light-dark(#8a5a00, #f0c15a);
+  --link:   light-dark(#8f3d1c, #f0a07a);
+}
+/* ── Polestar — Void, Snow, Swedish Gold ── */
+[data-scheme=polestar] {
+  --band:  light-dark(#1d1f22, #141518);   --band-ink: #f2f2ee;
+  --bg:    light-dark(#f2f2ee, #101113);   --paper: light-dark(#fcfcfa, #18191c);
+  --soft:  light-dark(#e8e8e3, #1f2124);   --line:  light-dark(#d9d9d2, #2a2d31);
+  --ink:   light-dark(#1d1f22, #ecece8);   --muted: light-dark(#62656a, #9b9ea3);
+  --band-accent: #d4a13e; --fill: light-dark(#d4a13e, #dcac4c); --on-fill: #1d1f22;
+  --accent: light-dark(#8a6516, #e0b55e);
+}
+/* ── Ferrari — Rosso Corsa band, warm ivory page, Giallo Modena ── */
+[data-scheme=ferrari] {
+  --band:  light-dark(#d40000, #7a0a0f);   --band-ink: #fff8ec;
+  --bg:    light-dark(#f6f2ec, #120d0d);   --paper: light-dark(#fffcf7, #1b1414);
+  --soft:  light-dark(#efe8df, #241a1a);   --line:  light-dark(#e2d8cc, #352626);
+  --ink:   light-dark(#1c1414, #f3ebe6);   --muted: light-dark(#6e605c, #b3a39f);
+  --band-accent: #ffd100; --fill: light-dark(#ffcc00, #ffd426); --on-fill: #1c1414;
+  --accent: light-dark(#8a6700, #ffd84a);
+}
+/* ── Porsche 911 GT3 RS — Graphite band, GT Silver page, Python Green ── */
+[data-scheme=porsche] {
+  --band:  light-dark(#1e1f22, #121315);   --band-ink: #f2f3f3;
+  --bg:    light-dark(#eaecec, #111213);   --paper: light-dark(#fbfbfb, #191a1c);
+  --soft:  light-dark(#dfe2e3, #212225);   --line:  light-dark(#c4c9cb, #2d2f33);
+  --ink:   light-dark(#1e1f22, #eaecec);   --muted: light-dark(#5c6064, #9ca1a5);
+  --band-accent: #6cc04a; --fill: light-dark(#5aad34, #6cc04a); --on-fill: #0e1a0a;
+  --accent: light-dark(#2e7614, #82d35f);
+}
+/* ── BMW M — M navy band, Alpine White page, M Blue; the tab wears the M stripe ── */
+[data-scheme=bmw] {
+  --band:  light-dark(#15224a, #0f1733);   --band-ink: #eef3fb;
+  --bg:    light-dark(#eef1f5, #0e1220);   --paper: light-dark(#fbfcfe, #151a2a);
+  --soft:  light-dark(#e3e8ef, #1c2235);   --line:  light-dark(#cfd7e2, #28304a);
+  --ink:   light-dark(#121a33, #e5eaf3);   --muted: light-dark(#56617a, #97a3bb);
+  --band-accent: #81c4ff; --fill: light-dark(#1c69d4, #3b86ec); --on-fill: light-dark(#ffffff, #06122e);
+  --accent: light-dark(#1556b0, #7db8ff);
+  --tab-line: linear-gradient(90deg, #81c4ff 0 33.3%, #2a5ca8 33.3% 66.6%, #e7222e 66.6%);
+}
+/* ── Mercedes-AMG — Obsidian band, Silver Arrows page, Petronas teal ── */
+[data-scheme=amg] {
+  --band:  light-dark(#131517, #0c0e0f);   --band-ink: #e9ecee;
+  --bg:    light-dark(#e4e7e9, #0e1011);   --paper: light-dark(#f9fafb, #161819);
+  --soft:  light-dark(#d8dcdf, #1d2022);   --line:  light-dark(#c0c6ca, #2a2e31);
+  --ink:   light-dark(#131517, #e6e9eb);   --muted: light-dark(#596066, #9aa1a6);
+  --band-accent: #00c2b8; --fill: light-dark(#00a19b, #13bdb5); --on-fill: #061a19;
+  --accent: light-dark(#007470, #3fd0c8);
+}
+/* ── McLaren — Anthracite band, pale page, Papaya ── */
+[data-scheme=mclaren] {
+  --band:  light-dark(#1b1c1f, #111113);   --band-ink: #f5f5f5;
+  --bg:    light-dark(#f1f1f0, #0f0f10);   --paper: light-dark(#fcfcfc, #18181a);
+  --soft:  light-dark(#e6e7e7, #202022);   --line:  light-dark(#d2d4d5, #2d2d30);
+  --ink:   light-dark(#1b1c1f, #ededee);   --muted: light-dark(#606266, #a0a2a6);
+  --band-accent: #ff8000; --fill: light-dark(#ff8000, #ff8f1f); --on-fill: #1b1c1f;
+  --accent: light-dark(#b05200, #ffa04a);
+}
+/* ── Audi RS — Nardo Grey band (Mythos Black after dark), pale Nardo page, RS Red ── */
+[data-scheme=audi] {
+  --band:  light-dark(#92999c, #202427);   --band-ink: light-dark(#121517, #eef0f1);
+  --bg:    light-dark(#eceeef, #121416);   --paper: light-dark(#fbfbfc, #1a1d20);
+  --soft:  light-dark(#e0e3e5, #23272a);   --line:  light-dark(#cdd2d4, #2e3236);
+  --ink:   light-dark(#202427, #e8ebec);   --muted: light-dark(#5a6165, #9ba1a5);
+  --band-accent: light-dark(#b8131a, #f0444a); --fill: light-dark(#d71920, #e8343a); --on-fill: #ffffff;
+  --accent: light-dark(#b3141a, #ff6a6e);
+}
+/* ── Volvo Rally — Polestar Cyan band, Arctic White page, Swedish Yellow ──
+   In light mode the cyan band carries near-black text; yellow is unreadable as
+   text on white, so --accent is a deep gold of the same hue. */
+[data-scheme=volvo] {
+  --band:  light-dark(#00a6c8, #00627a);   --band-ink: light-dark(#06202a, #f1f3f2);
+  --bg:    light-dark(#f1f3f2, #0c1316);   --paper: light-dark(#fcfdfd, #131c20);
+  --soft:  light-dark(#e5eaea, #1a2529);   --line:  light-dark(#d0d9da, #26343a);
+  --ink:   light-dark(#0f1c22, #e6eef0);   --muted: light-dark(#55666c, #96a7ac);
+  --band-accent: #f2c300; --fill: light-dark(#f2c300, #f5cc1f); --on-fill: #14212a;
+  --accent: light-dark(#806400, #f7d34a);
 }
 
 *, *::before, *::after { box-sizing: border-box; min-width: 0; }
@@ -26,13 +142,13 @@ body {
   padding-bottom: calc(80px + env(safe-area-inset-bottom));
 }
 button, input, select, textarea { font: inherit; color: inherit; }
-a { color: var(--green); }
+a { color: var(--link); }
 .wrap { max-width: 760px; margin: 0 auto; padding: 0 max(4vw, 16px); }
 .muted { color: var(--muted); }
 [hidden] { display: none !important; }
 
 /* ── Header ─────────────────────────────────────────────────── */
-header.band { background: var(--band); color: #f6efe0; padding: calc(20px + env(safe-area-inset-top)) 0 0; }
+header.band { background: var(--band); color: var(--band-ink); padding: calc(20px + env(safe-area-inset-top)) 0 0; }
 .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
 .kicker { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; opacity: .8; font-weight: 600; }
 h1 { font: 700 clamp(30px, 6vw, 42px)/1.05 var(--head); margin: 2px 0 0; }
@@ -43,7 +159,7 @@ nav button {
   background: transparent; color: inherit; border: 0; border-bottom: 3px solid transparent;
   font-weight: 600; padding: 8px 12px; min-height: 44px; cursor: pointer; opacity: .78; white-space: nowrap;
 }
-nav button[aria-current="true"] { border-color: #f6efe0; opacity: 1; }
+nav button[aria-current="true"] { background: var(--tab-line) left bottom / 100% 3px no-repeat border-box; opacity: 1; }
 .icon-btn { background: transparent; border: 0; color: inherit; width: 44px; height: 44px; border-radius: 10px; display: grid; place-items: center; cursor: pointer; }
 .icon-btn:hover { background: rgba(255,255,255,.12); }
 
@@ -56,28 +172,28 @@ nav button[aria-current="true"] { border-color: #f6efe0; opacity: 1; }
 }
 a.btn { text-decoration: none; }
 .btn:hover { border-color: var(--muted); }
-.btn.primary { background: var(--band); border-color: var(--band); color: #f6efe0; }
-.btn.danger  { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.btn.danger  { background: var(--red); border-color: var(--red); color: #fff; }
 .btn.ghost   { background: transparent; }
 .btn.small   { min-height: 34px; padding: 5px 12px; font-size: 14px; }
 .btn:disabled { opacity: .55; cursor: default; }
 .linkish { background: none; border: 0; padding: 4px 6px; color: var(--muted); cursor: pointer; font-size: 14px; border-radius: 6px; }
 .linkish:hover { color: var(--ink); background: var(--soft); }
-.linkish.danger:hover { color: var(--accent); }
+.linkish.danger:hover { color: var(--red); }
 
 label { display: block; font-weight: 600; font-size: 14px; margin: 0 0 12px; }
 input:not([type=checkbox]):not([type=radio]), select, textarea {
   display: block; width: 100%; margin-top: 4px; padding: 10px 12px; border: 1px solid var(--line);
   border-radius: var(--r-sm); background: var(--paper); font-weight: 400; font-size: 16px;
 }
-input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 label.check { display: flex; align-items: center; gap: 8px; font-weight: 500; }
 .row { display: flex; gap: 10px; flex-wrap: wrap; }
 .row > label { flex: 1 1 140px; }
 .row > label.time { flex: 1 1 100px; }
 fieldset.radios { border: 0; padding: 0; margin: 0 0 12px; }
 fieldset.radios label { display: flex; gap: 8px; align-items: center; font-weight: 500; margin-bottom: 6px; }
-.form-error { color: var(--accent); font-weight: 600; margin: 0 0 12px; }
+.form-error { color: var(--red); font-weight: 600; margin: 0 0 12px; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 .inline-form { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
 .inline-form label { flex: 1 1 160px; margin: 0; }
@@ -105,8 +221,8 @@ section.panel { background: var(--paper); border: 1px solid var(--line); border-
   padding: 14px 16px; margin: 8px 0; display: grid; grid-template-columns: 76px 1fr; gap: 4px 14px;
   position: relative;
 }
-.event.today::before { content: ""; position: absolute; top: -5px; left: 22px; width: 12px; height: 12px; border-radius: 50%; background: var(--accent); box-shadow: 0 1px 2px rgba(0,0,0,.3); }
-.event .when { font-weight: 700; font-size: 15px; color: var(--green); line-height: 1.3; }
+.event.today::before { content: ""; position: absolute; top: -5px; left: 22px; width: 12px; height: 12px; border-radius: 50%; background: var(--fill); box-shadow: 0 1px 2px rgba(0,0,0,.3); }
+.event .when { font-weight: 700; font-size: 15px; color: var(--link); line-height: 1.3; }
 .event .when small { display: block; font-weight: 500; color: var(--muted); }
 .event .title { font: 700 18px/1.3 var(--head); margin: 0; overflow-wrap: anywhere; }
 .event .meta { color: var(--muted); font-size: 14px; display: flex; flex-wrap: wrap; gap: 4px 12px; }
@@ -117,7 +233,7 @@ section.panel { background: var(--paper); border: 1px solid var(--line); border-
 .event .who b { color: var(--ink); font-weight: 600; }
 .event.hidden-ev { opacity: .6; }
 .tag { display: inline-block; font-size: 12px; font-weight: 700; padding: 1px 8px; border-radius: 999px; background: var(--soft); border: 1px solid var(--line); color: var(--muted); }
-.tag.warn { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.tag.warn { color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, var(--line)); }
 .tag.ok   { color: var(--green); }
 
 .list { list-style: none; margin: 0; padding: 0; }
@@ -125,7 +241,7 @@ section.panel { background: var(--paper); border: 1px solid var(--line); border-
 .list li:last-child { border-bottom: 0; }
 .list .main { flex: 1; }
 .list .sub { font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
-.avatar { width: 38px; height: 38px; border-radius: 50%; background: var(--band); color: #f6efe0; display: grid; place-items: center; font-weight: 700; flex: none; }
+.avatar { width: 38px; height: 38px; border-radius: 50%; background: var(--primary); color: var(--on-primary); display: grid; place-items: center; font-weight: 700; flex: none; }
 .person { display: flex; gap: 10px; align-items: center; flex: 1; }
 .suggest { border: 1px solid var(--line); border-radius: var(--r-sm); margin: -6px 0 12px; background: var(--paper); }
 .suggest button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 10px 12px; cursor: pointer; border-bottom: 1px solid var(--line); }
@@ -134,7 +250,7 @@ section.panel { background: var(--paper); border: 1px solid var(--line); border-
 
 .check-result { border-radius: var(--r-sm); padding: 12px 14px; margin: 12px 0 0; border: 1px solid; }
 .check-result.ok  { border-color: color-mix(in srgb, var(--green) 50%, var(--line)); background: color-mix(in srgb, var(--green) 8%, var(--paper)); }
-.check-result.bad { border-color: color-mix(in srgb, var(--accent) 50%, var(--line)); background: color-mix(in srgb, var(--accent) 7%, var(--paper)); }
+.check-result.bad { border-color: color-mix(in srgb, var(--red) 50%, var(--line)); background: color-mix(in srgb, var(--red) 7%, var(--paper)); }
 .check-result ul { margin: 6px 0 0; padding-left: 18px; font-size: 14px; }
 
 .fab {
@@ -188,7 +304,7 @@ dialog::backdrop { background: rgba(20, 25, 15, .45); }
 /* ── Happening cards open a detail sheet ─────────────────────── */
 .event[data-act="open"] { cursor: pointer; transition: border-color .15s, box-shadow .15s; }
 .event[data-act="open"]:hover { border-color: var(--muted); box-shadow: 0 2px 10px rgba(0,0,0,.06); }
-.event:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+.event:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 .detail-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .detail-head h2 { margin: 4px 0 10px; overflow-wrap: anywhere; }
 .detail-list { display: grid; grid-template-columns: 84px 1fr; gap: 8px 12px; margin: 0 0 12px; }
@@ -206,3 +322,21 @@ dialog::backdrop { background: rgba(20, 25, 15, .45); }
   .detail-actions .btn.primary { flex: 1 1 100%; justify-content: center; order: -1; }
   .detail-actions .spacer { display: none; }
 }
+
+/* ── Look: colourway picker and light/dark toggle ────────────── */
+.schemes { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin: 8px 0 18px; }
+.scheme-card {
+  display: grid; gap: 6px; text-align: left; cursor: pointer; padding: 8px; border-radius: var(--r-md);
+  background: var(--paper); color: var(--ink); border: 2px solid var(--line); min-height: 44px;
+}
+.scheme-card[aria-pressed="true"] { border-color: var(--fill); box-shadow: 0 0 0 1px var(--fill); }
+.scheme-chips { display: grid; grid-template-columns: 1.4fr 1fr 1fr; height: 30px; border-radius: 7px; overflow: hidden; border: 1px solid var(--line); }
+.scheme-chips span:nth-child(1) { background: var(--band); }
+.scheme-chips span:nth-child(2) { background: var(--bg); }
+.scheme-chips span:nth-child(3) { background: var(--fill); }
+.scheme-name { font-weight: 600; font-size: 14px; line-height: 1.2; }
+.scheme-tag  { font-size: 12px; color: var(--muted); line-height: 1.3; }
+.look-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 14px; }
+.seg { display: inline-flex; background: var(--soft); border: 1px solid var(--line); border-radius: 999px; padding: 3px; gap: 2px; }
+.seg button { min-height: 36px; padding: 0 14px; border: 0; border-radius: 999px; background: transparent; color: var(--muted); font-weight: 600; font-size: 14px; cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--fill); color: var(--on-fill); }
