@@ -27,7 +27,7 @@
  * it as `Authorization: Bearer …`.
  */
 
-const APP_VERSION           = '0.7.1';
+const APP_VERSION           = '0.8.0';
 const SESSION_TOUCH_MS      = 60 * 60 * 1000;     // update last_seen at most hourly
 const REPORT_HIDE_THRESHOLD = 3;                  // distinct reporters before auto-hide
 const SOURCE_REFRESH_HOURS  = 12;
@@ -63,7 +63,7 @@ const LEN = { title: 200, description: 4000, location: 300, url: 1000, displayNa
 // repeat) and records SCHEMA_VERSION in the meta table. To change the schema
 // later, add statements here and bump SCHEMA_VERSION.
 
-const SCHEMA_VERSION = '4';   // 2: users.is_admin (first account is admin); 3: events.details_at; 4: sources.details_blocked_at
+const SCHEMA_VERSION = '5';   // 2: users.is_admin (first account is admin); 3: events.details_at; 4: sources.details_blocked_at; 5: towns.kind + source_places (regions)
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS users ( id TEXT PRIMARY KEY, handle TEXT NOT NULL UNIQUE COLLATE NOCASE, display_name TEXT NOT NULL, google_sub TEXT UNIQUE, token_hash TEXT UNIQUE, is_admin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL )`,
   `CREATE TABLE IF NOT EXISTS sessions ( token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL )`,
@@ -83,6 +83,8 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS blocks ( blocker_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, blocked_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, PRIMARY KEY (blocker_id, blocked_id) )`,
   `CREATE TABLE IF NOT EXISTS rate_limits ( key TEXT PRIMARY KEY, window_start INTEGER NOT NULL, count INTEGER NOT NULL )`,
   `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+  // Regional sources: a place name in an event's location → the town it belongs to.
+  `CREATE TABLE IF NOT EXISTS source_places ( source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, place TEXT NOT NULL COLLATE NOCASE, town_id TEXT NOT NULL REFERENCES towns(id) ON DELETE CASCADE, PRIMARY KEY (source_id, place) )`,
 ];
 
 let schemaReady = false;   // per isolate
@@ -103,6 +105,7 @@ async function ensureSchema(env) {
     'ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0',   // v2
     'ALTER TABLE events ADD COLUMN details_at INTEGER',                   // v3
     'ALTER TABLE sources ADD COLUMN details_blocked_at INTEGER',          // v4
+    "ALTER TABLE towns ADD COLUMN kind TEXT NOT NULL DEFAULT 'town'",    // v5: 'town' | 'region'
   ]) {
     try { await env.DB.prepare(sql).run(); }
     catch (e) { if (!/duplicate column/i.test(String(e?.message || e))) throw e; }
@@ -455,7 +458,8 @@ async function handleUsers(request, env, path, url, me) {
 
 // ── Towns ─────────────────────────────────────────────────────────────────
 
-const townOut = t => ({ id: t.id, name: t.name, region: t.region, country: t.country, timezone: t.timezone, label: `${t.name}, ${t.region}` });
+const townOut = t => ({ id: t.id, name: t.name, region: t.region, country: t.country, timezone: t.timezone, kind: t.kind || 'town',
+  label: t.kind === 'region' ? `${t.name} (region), ${t.region}` : `${t.name}, ${t.region}` });
 
 function validTimezone(tz) {
   if (!tz) return null;
@@ -498,13 +502,19 @@ async function handleTowns(request, env, path, url, me) {
       const region  = clip(body.region, 40)?.toUpperCase();
       const country = (clip(body.country, 2) || 'US').toUpperCase();
       if (!name || !region) fail(400, 'Town name and state/region are required');
+      const kind  = body.kind === 'region' ? 'region' : 'town';
       const name2 = name.replace(/\s+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-      const slug  = slugify(name, region, country);
-      await env.DB.prepare(
-        `INSERT INTO towns (id, slug, name, region, country, timezone, created_by, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(slug) DO NOTHING`)
-        .bind(newId(), slug, name2, region, country, validTimezone(body.timezone), me.id, now()).run();
+      const slug  = kind === 'region' ? slugify('region', name, region, country) : slugify(name, region, country);
+      const ins = await env.DB.prepare(
+        `INSERT INTO towns (id, slug, name, region, country, timezone, created_by, created_at, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(slug) DO NOTHING`)
+        .bind(newId(), slug, name2, region, country, validTimezone(body.timezone), me.id, now(), kind).run();
       town = await env.DB.prepare('SELECT * FROM towns WHERE slug = ?1').bind(slug).first();
+      // A brand-new town: regional sources in that state hand it the events
+      // that name it, out of their catch-all.
+      if (ins.meta?.changes && kind === 'town') {
+        try { await rematchRegionalSources(env, town.region, town.country); } catch (e) { console.error('[towns] rematch', e); }
+      }
       if (!town.timezone && validTimezone(body.timezone)) {
         await env.DB.prepare('UPDATE towns SET timezone = ?2 WHERE id = ?1').bind(town.id, validTimezone(body.timezone)).run();
         town.timezone = validTimezone(body.timezone);
@@ -1416,6 +1426,7 @@ async function checkLibCal(pageUrl, pageText, tz, town, budget) {
   if (!sub.ok) return sub;
   let note = 'LibCal library calendar';
   if (branch) note += `, ${branch.name} only.`;
+  else if (branches.length > 1 && !town) note += `, all ${branches.length} branches.`;
   else if (branches.length > 1) note += `, all ${branches.length} branches (${branches.map(b => b.name).join(', ')}). None is named after ${town || 'this town'}, so events from every branch were imported.`;
   else note += '.';
   return { ...sub, discoveredFrom: pageUrl, message: `${note} ${sub.message}` };
@@ -1519,23 +1530,97 @@ async function importEvents(env, source, events, extra = []) {
     `INSERT INTO events (id, town_id, user_id, source_id, external_id, title, description, location, url, starts_at, ends_at, all_day, visibility, details_at, created_at, updated_at)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'public', ?14, ?13, ?13)
      ON CONFLICT(source_id, external_id) DO UPDATE SET
-       title = excluded.title, description = excluded.description, location = excluded.location, url = excluded.url,
+       town_id = excluded.town_id, title = excluded.title, description = excluded.description, location = excluded.location, url = excluded.url,
        starts_at = excluded.starts_at, ends_at = excluded.ends_at, all_day = excluded.all_day,
        details_at = COALESCE(excluded.details_at, events.details_at), updated_at = excluded.updated_at`)
-    .bind(newId(), source.town_id, source.user_id, source.id, eventExtId(e),
+    .bind(newId(), e.townId || source.town_id, source.user_id, source.id, eventExtId(e),
           e.title, e.description, e.location, e.url, e.startsAt, e.endsAt, e.allDay ? 1 : 0, t, e.detailsAt || null));
   // Upcoming events that vanished from the source were cancelled or moved.
   stmts.push(env.DB.prepare('DELETE FROM events WHERE source_id = ?1 AND starts_at > ?2 AND updated_at < ?3').bind(source.id, now(), t));
   await env.DB.batch([...stmts, ...extra]);
 }
 
+// ── Regional sources ──────────────────────────────────────────────────────
+// A source added to a region (a towns row with kind 'region') covers several
+// towns. Each event goes to the town its location names: first a place the
+// source's owner assigned ("R.T. Jones Memorial Library" → Canton), then any
+// existing town in the same state whose name appears in the location as a
+// whole word. Everything else stays in the region, which is the catch-all.
+// When a new town is created, matching events move to it straight away.
+
+// The venue part of a location: "Room, Woodstock Public Library" → "Woodstock Public Library".
+const placeOf = loc => { const parts = String(loc || '').split(',').map(s => s.trim()).filter(Boolean); return parts.length ? parts[parts.length - 1] : ''; };
+
+async function regionContext(env, source) {
+  const region = await env.DB.prepare('SELECT * FROM towns WHERE id = ?1').bind(source.town_id).first();
+  if (!region || region.kind !== 'region') return null;
+  const { results: towns } = await env.DB.prepare(
+    `SELECT id, name FROM towns WHERE kind = 'town' AND region = ?1 AND country = ?2`).bind(region.region, region.country).all();
+  const aliases = source.id ? (await env.DB.prepare('SELECT place, town_id FROM source_places WHERE source_id = ?1').bind(source.id).all()).results : [];
+  const pats = towns.map(t => ({ id: t.id, name: t.name, re: new RegExp(`\\b${t.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi') }));
+  return { region, towns, aliases, pats };
+}
+
+// → { townId, how: 'place' | 'name' | null }
+function matchTown(location, ctx) {
+  const loc = String(location || '');
+  if (!loc) return { townId: ctx.region.id, how: null };
+  const low = loc.toLowerCase();
+  const alias = ctx.aliases.find(a => low.includes(String(a.place).toLowerCase()));
+  if (alias) return { townId: alias.town_id, how: 'place' };
+  // The town named last wins (addresses end with the city), then the longer name.
+  let best = null;
+  for (const p of ctx.pats) {
+    p.re.lastIndex = 0;
+    let m, at = -1;
+    while ((m = p.re.exec(loc))) at = m.index;
+    if (at >= 0 && (!best || at > best.at || (at === best.at && p.name.length > best.name.length))) best = { id: p.id, name: p.name, at };
+  }
+  return best ? { townId: best.id, how: 'name' } : { townId: ctx.region.id, how: null };
+}
+
+// Sets e.townId on each event and returns per-town counts (catch-all included).
+function assignTowns(events, ctx) {
+  const counts = new Map();
+  for (const e of events) {
+    e.townId = matchTown(e.location, ctx).townId;
+    counts.set(e.townId, (counts.get(e.townId) || 0) + 1);
+  }
+  const nameOf = id => id === ctx.region.id ? `${ctx.region.name} (catch-all)` : ctx.towns.find(t => t.id === id)?.name || '?';
+  return [...counts].map(([townId, count]) => ({ townId, name: nameOf(townId), count, catchAll: townId === ctx.region.id }))
+    .sort((a, b) => (a.catchAll - b.catchAll) || b.count - a.count);
+}
+const townsSummary = list => list.length ? ` By town: ${list.map(t => `${t.name} ${t.count}`).join(', ')}.` : '';
+
+// Re-run matching over a regional source's saved events (no fetching).
+async function rematchSource(env, source) {
+  const ctx = await regionContext(env, source);
+  if (!ctx) return 0;
+  const { results } = await env.DB.prepare('SELECT id, town_id, location FROM events WHERE source_id = ?1').bind(source.id).all();
+  const stmts = [];
+  for (const e of results) {
+    const townId = matchTown(e.location, ctx).townId;
+    if (townId !== e.town_id) stmts.push(env.DB.prepare('UPDATE events SET town_id = ?2 WHERE id = ?1').bind(e.id, townId));
+  }
+  for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
+  return stmts.length;
+}
+
+async function rematchRegionalSources(env, region, country) {
+  const { results } = await env.DB.prepare(
+    `SELECT s.* FROM sources s JOIN towns r ON r.id = s.town_id WHERE r.kind = 'region' AND r.region = ?1 AND r.country = ?2`).bind(region, country).all();
+  for (const s of results) await rematchSource(env, s);
+}
+
 async function townTz(env, townId) {
   const t = await env.DB.prepare('SELECT timezone FROM towns WHERE id = ?1').bind(townId).first();
   return t?.timezone || null;
 }
+// The town's name, for picking one branch of a multi-branch calendar. Regions
+// keep every branch, so they get null.
 async function townName(env, townId) {
-  const t = await env.DB.prepare('SELECT name FROM towns WHERE id = ?1').bind(townId).first();
-  return t?.name || null;
+  const t = await env.DB.prepare('SELECT name, kind FROM towns WHERE id = ?1').bind(townId).first();
+  return t && t.kind !== 'region' ? t.name : null;
 }
 
 async function refreshSource(env, source, budget = newBudget(FETCH_BUDGET_REQUEST)) {
@@ -1555,6 +1640,8 @@ async function refreshSource(env, source, budget = newBudget(FETCH_BUDGET_REQUES
         blockedAt = result.details.blocked ? t : result.details.filled ? null : blockedAt;
       }
     }
+    const ctx = await regionContext(env, source);
+    if (ctx) { result.towns = assignTowns(result.events, ctx); result.message += townsSummary(result.towns); }
     await importEvents(env, source, result.events, [env.DB.prepare(
       `UPDATE sources SET status = 'ok', last_checked_at = ?2, last_ok_at = ?2, last_count = ?3, last_error = NULL, fail_count = 0, details_blocked_at = ?4 WHERE id = ?1`)
       .bind(source.id, t, result.count, blockedAt)]);
@@ -1568,7 +1655,7 @@ async function refreshSource(env, source, budget = newBudget(FETCH_BUDGET_REQUES
 }
 
 const sourceOut = s => ({
-  id: s.id, townId: s.town_id, townName: s.town_name, url: s.url, kind: s.kind, label: s.label, status: s.status,
+  id: s.id, townId: s.town_id, townName: s.town_name, regional: s.town_kind === 'region', url: s.url, kind: s.kind, label: s.label, status: s.status,
   lastCheckedAt: s.last_checked_at, lastOkAt: s.last_ok_at, lastCount: s.last_count, lastError: s.last_error,
   detailsBlocked: !!s.details_blocked_at,
 });
@@ -1590,6 +1677,8 @@ async function handleSources(request, env, path, me) {
       result.message += detailsSummary(result.details);
       result.sample = sample.map(e => ({ title: e.title, startsAt: e.startsAt, allDay: e.allDay, location: e.location }));
     }
+    const ctx = result.ok && body.townId ? await regionContext(env, { town_id: String(body.townId) }) : null;
+    if (ctx) { result.towns = assignTowns(events, ctx); result.message += townsSummary(result.towns); }
     return { result };
   }
 
@@ -1627,18 +1716,58 @@ async function handleSources(request, env, path, me) {
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', ?7, ?7, ?8, ?7, ?9)`)
       .bind(source.id, townId, me.id, source.url, source.kind, source.label, t, result.count, blockedAt).run();
     publicResult.sample = events.slice(0, 5).map(e => ({ title: e.title, startsAt: e.startsAt, allDay: e.allDay, location: e.location }));
+    const ctx = await regionContext(env, source);
+    if (ctx) { publicResult.towns = assignTowns(events, ctx); publicResult.message += townsSummary(publicResult.towns); }
     await importEvents(env, source, events);
     return { result: publicResult, source: { ...sourceOut({ ...source, status: 'ok', last_checked_at: t, last_ok_at: t, last_count: result.count }) } };
   }
 
   if (path === '/me/sources' && m === 'GET') {
     const { results } = await env.DB.prepare(
-      `SELECT s.*, t.name AS town_name FROM sources s JOIN towns t ON t.id = s.town_id WHERE s.user_id = ?1 ORDER BY t.name, s.created_at`)
+      `SELECT s.*, t.name AS town_name, t.kind AS town_kind FROM sources s JOIN towns t ON t.id = s.town_id WHERE s.user_id = ?1 ORDER BY t.name, s.created_at`)
       .bind(me.id).all();
     return { sources: results.map(sourceOut) };
   }
 
   let r;
+  // Regional source places: GET → each venue with its event count and town;
+  // PUT { place, townId|null } → assign a venue to a town (null = automatic).
+  if ((r = path.match(/^\/sources\/([^/]+)\/places$/))) {
+    const s = await env.DB.prepare('SELECT * FROM sources WHERE id = ?1 AND user_id = ?2').bind(r[1], me.id).first();
+    if (!s) fail(404, 'No such source');
+    if (m === 'PUT') {
+      await rateLimit(env, 'write', me.id);
+      const body = await readJson(request);
+      const place = clip(body.place, LEN.location);
+      if (!place) fail(400, 'Which place?');
+      if (body.townId) {
+        const t = await env.DB.prepare(`SELECT id FROM towns WHERE id = ?1`).bind(String(body.townId)).first();
+        if (!t) fail(404, 'No such town');
+        await env.DB.prepare(`INSERT INTO source_places (source_id, place, town_id) VALUES (?1, ?2, ?3)
+                              ON CONFLICT(source_id, place) DO UPDATE SET town_id = excluded.town_id`).bind(s.id, place, t.id).run();
+      } else {
+        await env.DB.prepare('DELETE FROM source_places WHERE source_id = ?1 AND place = ?2').bind(s.id, place).run();
+      }
+      await rematchSource(env, s);
+    } else if (m !== 'GET') return undefined;
+    const ctx = await regionContext(env, s);
+    if (!ctx) fail(400, 'This source is not regional');
+    const { results } = await env.DB.prepare('SELECT location FROM events WHERE source_id = ?1 AND COALESCE(ends_at, starts_at) >= ?2').bind(s.id, now()).all();
+    const byPlace = new Map();
+    for (const e of results) {
+      const place = placeOf(e.location) || '';
+      const cur = byPlace.get(place) || { place, count: 0, ...matchTown(e.location, ctx) };
+      cur.count++; byPlace.set(place, cur);
+    }
+    const nameOf = id => id === ctx.region.id ? null : ctx.towns.find(t => t.id === id)?.name || null;
+    return {
+      region: townOut(ctx.region),
+      towns: ctx.towns.map(t => ({ id: t.id, name: t.name })).sort((a, b) => a.name.localeCompare(b.name)),
+      places: [...byPlace.values()].map(p => ({ place: p.place, count: p.count, townId: p.townId === ctx.region.id ? null : p.townId, townName: nameOf(p.townId), how: p.how }))
+        .sort((a, b) => (!!a.townId - !!b.townId) || b.count - a.count),
+    };
+  }
+
   if ((r = path.match(/^\/sources\/([^/]+)(\/refresh)?$/))) {
     const s = await env.DB.prepare('SELECT * FROM sources WHERE id = ?1 AND user_id = ?2').bind(r[1], me.id).first();
     if (!s) fail(404, 'No such source');
