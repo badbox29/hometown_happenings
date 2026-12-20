@@ -27,7 +27,7 @@
  * it as `Authorization: Bearer …`.
  */
 
-const APP_VERSION           = '0.6.0';
+const APP_VERSION           = '0.7.1';
 const SESSION_TOUCH_MS      = 60 * 60 * 1000;     // update last_seen at most hourly
 const REPORT_HIDE_THRESHOLD = 3;                  // distinct reporters before auto-hide
 const SOURCE_REFRESH_HOURS  = 12;
@@ -718,7 +718,7 @@ async function fetchText(url, budget) {
     redirect: 'follow',
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     headers: {
-      'User-Agent': 'HometownHappenings/0.6 (community events calendar)',
+      'User-Agent': `HometownHappenings/${APP_VERSION} (community events calendar)`,
       'Accept': 'text/calendar, application/rss+xml, application/atom+xml, application/xml;q=0.9, text/html;q=0.8, */*;q=0.5',
     },
     cf: { cacheTtl: 300 },
@@ -1349,6 +1349,78 @@ function detectKind(text, contentType) {
   return 'html';
 }
 
+// ── Embedded calendars (Wix HTML embeds, iframes) and LibCal ─────────────
+// Some sites show their calendar inside an embed, so the page itself has no
+// events. Plain pages use an <iframe>. Wix pages render embeds in the browser:
+// the embed's address is in the page's own settings file on Wix's asset host,
+// which the page links as <link id="features_<pageId>">. Returns up to 3
+// addresses, calendar-looking ones first.
+const EMBED_SKIP_HOSTS = /(^|\.)(wix\.com|wixsite\.com|wixstatic\.com|parastorage\.com|wix-code\.com|filesusr\.com|youtube\.com|vimeo\.com|facebook\.com|instagram\.com|twitter\.com|x\.com|googletagmanager\.com|google-analytics\.com|userway\.org)$/i;
+async function embeddedCalendars(text, baseUrl, budget) {
+  const found = [];
+  for (const m of text.matchAll(/<iframe\b[^>]*?\s(?:data-)?src=["']([^"']+)["']/gi)) found.push(decodeEntities(m[1]));
+  for (const m of text.matchAll(/<link\s+href="(https:\/\/siteassets\.parastorage\.com\/pages\/pages\/thunderbolt\?[^"]+)"\s+id="features_([^"]+)"/g)) {
+    if (m[2] === 'masterPage' || budget.left < 4) continue;
+    try {
+      const got = await fetchText(m[1].replace(/&amp;/g, '&'), budget);   // only &amp; — the URL has params like &regional…
+      const walk = (v, depth) => {
+        if (!v || typeof v !== 'object' || depth > 12) return;
+        if (typeof v.url === 'string' && /^https?:\/\//i.test(v.url)) found.push(v.url);
+        for (const k in v) walk(v[k], depth + 1);
+      };
+      walk(JSON.parse(got.text), 0);
+    } catch (e) { console.error('[source] wix embeds', e?.message); }
+    break;   // the current page has one features file
+  }
+  const out = [];
+  for (const h of found) {
+    try {
+      const u = new URL(h, baseUrl);
+      if (!/^https?:$/.test(u.protocol) || EMBED_SKIP_HOSTS.test(u.hostname)) continue;
+      const s = u.toString();
+      if (!out.includes(s)) out.push(s);
+    } catch {}
+  }
+  const calendarish = s => /libcal\.com|calendar|events?\b|\.ics/i.test(s) ? 1 : 0;
+  return out.sort((a, b) => calendarish(b) - calendarish(a)).slice(0, 3);
+}
+
+// LibCal (Springshare), used by many public libraries. Its calendar pages and
+// widgets build events in the browser, but every LibCal site serves an iCal
+// feed: /ical_subscribe.php?src=p&cid=<calendar>[&cam=<branch>]. A library
+// system's calendar usually covers several branches ("campuses"); when one
+// branch name contains the town's name, only that branch is imported.
+const isLibCal = s => { try { return /(^|\.)libcal\.com$/i.test(new URL(s).hostname); } catch { return false; } };
+async function checkLibCal(pageUrl, pageText, tz, town, budget) {
+  const u = new URL(pageUrl);
+  let text = pageText || '';
+  if (!/baseCalendarId/.test(text)) {
+    try { text = (await fetchText(`https://${u.host}/calendar`, budget)).text; } catch { return null; }
+  }
+  const qCid = Number(u.searchParams.get('cid'));
+  const cid = qCid > 0 ? qCid : Number((text.match(/baseCalendarId:\s*(\d+)/) || [])[1]);
+  if (!cid) return null;
+  const select = (text.match(/<select[^>]*id="cam-dd"[\s\S]*?<\/select>/) || [''])[0];
+  const branches = [...select.matchAll(/<option[^>]*value="(\d+)"[^>]*>([^<]*)/g)]
+    .map(m => ({ id: Number(m[1]), name: decodeEntities(m[2]).trim() })).filter(b => b.id > 0 && b.name);
+  let branch = null;
+  const qCam = Number(u.searchParams.get('cam'));
+  if (qCam > 0) branch = branches.find(b => b.id === qCam) || { id: qCam, name: 'the chosen branch' };
+  else if (town) {
+    const re = new RegExp(`\\b${town.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+    const hits = branches.filter(b => re.test(b.name));
+    if (hits.length === 1) branch = hits[0];
+  }
+  const feed = `https://${u.host}/ical_subscribe.php?src=p&cid=${cid}${branch ? `&cam=${branch.id}` : ''}`;
+  const sub = await checkSource(feed, tz, 1, budget);
+  if (!sub.ok) return sub;
+  let note = 'LibCal library calendar';
+  if (branch) note += `, ${branch.name} only.`;
+  else if (branches.length > 1) note += `, all ${branches.length} branches (${branches.map(b => b.name).join(', ')}). None is named after ${town || 'this town'}, so events from every branch were imported.`;
+  else note += '.';
+  return { ...sub, discoveredFrom: pageUrl, message: `${note} ${sub.message}` };
+}
+
 // Normalise, keep upcoming, drop junk. Returns { events, total, past }.
 function usefulEvents(raw) {
   const t0 = now(), t1 = now() + IMPORT_HORIZON_DAYS * 86400e3;
@@ -1369,7 +1441,7 @@ function usefulEvents(raw) {
  *   { ok, kind, url, message, count, total, past, sample: [...], events }
  * `ok` is true only if at least one upcoming event came out.
  */
-async function checkSource(rawUrl, tz, depth = 0, budget = newBudget(FETCH_BUDGET_REQUEST)) {
+async function checkSource(rawUrl, tz, depth = 0, budget = newBudget(FETCH_BUDGET_REQUEST), town = null) {
   const url = assertFetchable(rawUrl);
   let got;
   try { got = await fetchText(url, budget); }
@@ -1378,6 +1450,11 @@ async function checkSource(rawUrl, tz, depth = 0, budget = newBudget(FETCH_BUDGE
     return { ok: false, url, kind: null, message: msg, count: 0, total: 0, past: 0, sample: [], events: [] };
   }
   const kind = detectKind(got.text, got.contentType);
+  // A LibCal calendar page or widget: use the site's iCal feed instead.
+  if (depth === 0 && kind === 'html' && isLibCal(got.finalUrl)) {
+    try { const lc = await checkLibCal(got.finalUrl, got.text, tz, town, budget); if (lc?.ok) return lc; }
+    catch (e) { console.error('[source] libcal', e?.message); }
+  }
   let raw = [];
   try {
     raw = kind === 'ical' ? parseIcal(got.text, tz) : kind === 'rss' ? parseFeed(got.text, tz)
@@ -1409,6 +1486,14 @@ async function checkSource(rawUrl, tz, depth = 0, budget = newBudget(FETCH_BUDGE
       let sub;
       try { sub = await checkSource(feed, tz, 1, budget); } catch { continue; }
       if (sub.ok) return { ...sub, discoveredFrom: url, message: `Found a ${sub.kind === 'ical' ? 'calendar' : 'feed'} linked from that page and used it. ${sub.message}` };
+    }
+  }
+  // The page shows its calendar in an embed (iframe or Wix HTML embed).
+  if (!events.length && kind === 'html' && depth === 0) {
+    for (const src of await embeddedCalendars(got.text, got.finalUrl, budget)) {
+      let sub;
+      try { sub = isLibCal(src) ? await checkLibCal(src, null, tz, town, budget) : await checkSource(src, tz, 1, budget); } catch { continue; }
+      if (sub?.ok) return { ...sub, discoveredFrom: url, message: `That page shows its calendar from ${new URL(src).hostname}, so I used that. ${sub.message}` };
     }
   }
 
@@ -1447,6 +1532,10 @@ async function importEvents(env, source, events, extra = []) {
 async function townTz(env, townId) {
   const t = await env.DB.prepare('SELECT timezone FROM towns WHERE id = ?1').bind(townId).first();
   return t?.timezone || null;
+}
+async function townName(env, townId) {
+  const t = await env.DB.prepare('SELECT name FROM towns WHERE id = ?1').bind(townId).first();
+  return t?.name || null;
 }
 
 async function refreshSource(env, source, budget = newBudget(FETCH_BUDGET_REQUEST)) {
@@ -1493,7 +1582,8 @@ async function handleSources(request, env, path, me) {
     const body = await readJson(request);
     const tz = body.townId ? await townTz(env, String(body.townId)) : validTimezone(body.timezone);
     const budget = newBudget(FETCH_BUDGET_REQUEST);
-    const { events, ...result } = await checkSource(body.url, tz, 0, budget);
+    const town = body.townId ? await townName(env, String(body.townId)) : null;
+    const { events, ...result } = await checkSource(body.url, tz, 0, budget, town);
     if (result.ok && result.kind === 'html') {
       const sample = events.slice(0, DETAIL_FETCHES_CHECK);
       result.details = await enrichFromDetails(sample, result.url, tz, budget, null, DETAIL_FETCHES_CHECK);
@@ -1516,7 +1606,7 @@ async function handleSources(request, env, path, me) {
 
     const tz = await townTz(env, townId);
     const budget = newBudget(FETCH_BUDGET_REQUEST);
-    const result = await checkSource(body.url, tz, 0, budget);
+    const result = await checkSource(body.url, tz, 0, budget, await townName(env, townId));
     const { events, ...publicResult } = result;
     if (!result.ok) return json({ error: result.message, result: publicResult }, 422);
 
