@@ -252,6 +252,11 @@ section.panel { background: var(--paper); border: 1px solid var(--line); border-
 .check-result.ok  { border-color: color-mix(in srgb, var(--green) 50%, var(--line)); background: color-mix(in srgb, var(--green) 8%, var(--paper)); }
 .check-result.bad { border-color: color-mix(in srgb, var(--red) 50%, var(--line)); background: color-mix(in srgb, var(--red) 7%, var(--paper)); }
 .check-result ul { margin: 6px 0 0; padding-left: 18px; font-size: 14px; }
+.list li.places-row { display: block; padding-top: 0; }
+table.places { width: 100%; border-collapse: collapse; font-size: 14px; }
+table.places td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-align: middle; }
+table.places td:last-child { text-align: right; white-space: nowrap; }
+table.places select { max-width: 200px; }
 
 .fab {
   position: fixed; right: max(16px, calc(50vw - 380px + 16px)); bottom: calc(18px + env(safe-area-inset-bottom));
