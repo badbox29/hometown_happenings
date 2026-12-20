@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = '0.8.0';
+const APP_VERSION = '0.9.0';
 
 // ── Helpers ───────────────────────────────────────────────────────
 const $   = id => document.getElementById(id);
@@ -657,7 +657,9 @@ function checkResultHtml(r, ok, tz) {
   return `<div class="check-result ${ok ? 'ok' : 'bad'}"><b>${ok ? '✓ Works.' : '✗ Not added.'}</b> ${esc(r.message)}
     ${r.url && r.discoveredFrom ? `<div class="muted" style="font-size:14px">Using ${esc(r.url)}</div>` : ''}
     ${r.towns?.length ? `<div class="muted" style="font-size:14px">Places that name none of the towns stay in the region. Use <b>Places</b> under My sources to send a venue (like a branch library) to its town.</div>` : ''}
-    ${sample ? `<ul>${sample}</ul>` : ''}</div>`;
+    ${sample ? `<ul>${sample}</ul>` : ''}
+    ${!ok && r.aiAvailable ? `<p style="margin:8px 0 0">The page loaded, but no calendar format was found. <button class="btn small" type="button" data-ai="test">Try reading it with AI</button></p>` : ''}
+    ${ok && r.kind === 'ai' && !r.saved ? `<p style="margin:8px 0 0"><button class="btn primary small" type="button" data-ai="add">Looks right: add these events</button></p>` : ''}</div>`;
 }
 
 async function renderSources() {
@@ -704,9 +706,9 @@ async function renderSources() {
       if (isNewRegion() && !f.regionState.value) f.regionState.value = state.towns.find(t => t.kind !== 'region')?.region || '';
     };
     f.townId.addEventListener('change', syncRegion); syncRegion();
-    const run = async (add, btn) => {
+    const run = async (add, btn, ai = false) => {
       if (!f.reportValidity()) return;
-      $('srcResult').innerHTML = '<p class="muted">Checking the source… this can take a few seconds.</p>';
+      $('srcResult').innerHTML = `<p class="muted">${ai ? 'Reading the page with AI… this can take up to a minute.' : 'Checking the source… this can take a few seconds.'}</p>`;
       await withBusy(btn, async () => {
         try {
           if (isNewRegion()) {
@@ -715,13 +717,13 @@ async function renderSources() {
             f.regionName.value = '';
           }
           if (add) {
-            const r = await api.post('/sources', { townId: f.townId.value, url: f.url.value, label: f.label.value });
-            $('srcResult').innerHTML = checkResultHtml(r.result, true, townTzOf(f.townId.value));
+            const r = await api.post('/sources', { townId: f.townId.value, url: f.url.value, label: f.label.value, ai });
+            $('srcResult').innerHTML = checkResultHtml({ ...r.result, saved: true }, true, townTzOf(f.townId.value));
             toast(`Added. ${r.result.count} events imported.`);
             f.url.value = ''; f.label.value = '';
             loadSources();
           } else {
-            const r = await api.post('/sources/check', { townId: f.townId.value, url: f.url.value });
+            const r = await api.post('/sources/check', { townId: f.townId.value, url: f.url.value, ai });
             $('srcResult').innerHTML = checkResultHtml(r.result, r.result.ok, townTzOf(f.townId.value));
           }
         } catch (x) {
@@ -731,6 +733,11 @@ async function renderSources() {
     };
     f.addEventListener('submit', e => { e.preventDefault(); run(true, $('srcAdd')); });
     $('srcTest').addEventListener('click', () => run(false, $('srcTest')));
+    // AI reading: preview first ("test"), then the person confirms ("add").
+    $('srcResult').addEventListener('click', e => {
+      const b = e.target.closest('[data-ai]'); if (!b) return;
+      run(b.dataset.ai === 'add', b, true);
+    });
   }
   loadSources();
 }
@@ -745,7 +752,7 @@ async function loadSources() {
         : `<span class="tag warn">Failing</span>`;
       const checked = s.lastCheckedAt ? `checked ${new Date(s.lastCheckedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : '';
       return `<li data-id="${esc(s.id)}"><div class="main"><b>${esc(s.label)}</b> ${status}
-          <div class="sub">${esc(s.townName)}${s.regional ? ' (region)' : ''} · ${esc({ ical: 'iCal', rss: 'RSS', json: 'Calendar data', html: 'Web page' }[s.kind] || s.kind)} · ${esc(checked)}</div>
+          <div class="sub">${esc(s.townName)}${s.regional ? ' (region)' : ''} · ${esc({ ical: 'iCal', rss: 'RSS', json: 'Calendar data', html: 'Web page', ai: 'AI reading' }[s.kind] || s.kind)} · ${esc(checked)}</div>
           <div class="sub">${esc(s.url)}</div>
           ${s.lastError && s.status !== 'ok' ? `<div class="sub" style="color:var(--accent)">${esc(s.lastError)}</div>` : ''}
           ${s.detailsBlocked ? `<div class="sub">This site doesn't allow automated access to its event pages, so its events show title, time and link only.</div>` : ''}</div>
