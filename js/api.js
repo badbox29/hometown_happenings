@@ -54,6 +54,7 @@ const api = {
   get:  p      => api.call('GET', p),
   post: (p, b) => api.call('POST', p, b ?? {}),
   patch:(p, b) => api.call('PATCH', p, b),
+  put:  (p, b) => api.call('PUT', p, b),
   del:  p      => api.call('DELETE', p),
 
   saveSession({ session, user, accountToken }) {

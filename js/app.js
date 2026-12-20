@@ -5,9 +5,9 @@
  * Worker; this file only renders and calls api.* (js/api.js).
  */
 'use strict';
- 
-const APP_VERSION = '0.7.0';
- 
+
+const APP_VERSION = '0.8.0';
+
 // ── Helpers ───────────────────────────────────────────────────────
 const $   = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -34,7 +34,7 @@ function zoned(y, m, d, h, mi, tz) {
 // timed start / end of day for all-day events when it has no end time.
 const effectiveEnd = ev => ev.endsAt || ev.startsAt + (ev.allDay ? 86400e3 : 3600e3);
 const dayKey = (t, tz) => { const p = parts(t, tz); return `${p.y}-${p.m}-${p.d}`; };
- 
+
 const state = {
   view: store.get('view') || 'feed',
   user: store.json('user'),
@@ -45,7 +45,7 @@ const state = {
   reporting: null,    // event being reported
   googleClientId: '',
 };
- 
+
 let toastTimer;
 function toast(msg) {
   const t = $('toast');
@@ -55,7 +55,7 @@ function toast(msg) {
 }
 function banner(msg) { const b = $('banner'); b.textContent = msg || ''; b.hidden = !msg; }
 function errMsg(e) { return e?.message || 'Something went wrong'; }
- 
+
 function fmtTime(t, tz) {
   try { return new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', timeZone: tz || undefined }); }
   catch { return new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
@@ -67,13 +67,13 @@ function fmtDayHead(t, tz) {
   const rel = diff === 0 ? 'Today' : diff === 1 ? 'Tomorrow' : diff > 1 && diff < 7 ? 'This week' : '';
   return { label: d.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', timeZone: 'UTC' }), rel, today: diff === 0 };
 }
- 
+
 async function withBusy(btn, fn) {
   const was = btn?.disabled;
   if (btn) btn.disabled = true;
   try { return await fn(); } finally { if (btn) btn.disabled = was; }
 }
- 
+
 // ── Boot ──────────────────────────────────────────────────────────
 async function boot() {
   document.querySelectorAll('dialog [data-close]').forEach(b => b.addEventListener('click', () => b.closest('dialog').close()));
@@ -89,7 +89,7 @@ async function boot() {
   });
   $('reportForm').addEventListener('submit', sendReport);
   window.addEventListener('hh-signed-out', () => { state.user = null; toast('Signed out'); render(); });
- 
+
   if (!api.base() || !api.signedIn()) return renderWelcome();
   try {
     const { user } = await api.get('/me');
@@ -100,13 +100,13 @@ async function boot() {
   }
   render();
 }
- 
+
 function go(view) {
   state.view = view; store.set('view', view);
   render();
   window.scrollTo({ top: 0 });
 }
- 
+
 async function render() {
   if (!api.signedIn()) return renderWelcome();
   $('nav').hidden = false; $('btnSettings').hidden = false;
@@ -114,18 +114,18 @@ async function render() {
   document.querySelectorAll('#nav button').forEach(b => b.setAttribute('aria-current', String(b.dataset.view === state.view)));
   ({ feed: renderFeed, towns: renderTowns, people: renderPeople, sources: renderSources }[state.view] || renderFeed)();
 }
- 
+
 async function loadTowns() {
   const { towns } = await api.get('/me/towns');
   state.towns = towns;
   if (state.townFilter && !towns.some(t => t.id === state.townFilter)) state.townFilter = '';
   return towns;
 }
- 
+
 // ══════════════════════════════════════════════════════════════════
 // Welcome / sign-in
 // ══════════════════════════════════════════════════════════════════
- 
+
 function renderWelcome() {
   $('nav').hidden = true; $('btnSettings').hidden = true;
   $('kicker').textContent = 'Community calendar';
@@ -134,7 +134,7 @@ function renderWelcome() {
     <div class="welcome">
       <p class="lede">What's going on around town, from you and the people you follow.</p>
       <p class="muted">Add your towns, post happenings, plug in the town calendar, and follow friends so their finds show up in your list.</p>
- 
+
       <section class="panel">
         <h2>1. Your server</h2>
         <form id="workerForm" class="inline-form">
@@ -143,7 +143,7 @@ function renderWelcome() {
         </form>
         <p class="muted" id="workerStatus">${worker ? 'Connected.' : 'Paste the address of your Cloudflare Worker (see the README).'}</p>
       </section>
- 
+
       <section class="panel" ${worker ? '' : 'hidden'} id="accountPanel">
         <h2>2. Your account</h2>
         <div class="choice">
@@ -170,7 +170,7 @@ function renderWelcome() {
         <p class="form-error" id="welcomeError" hidden></p>
       </section>
     </div>`;
- 
+
   $('workerForm').addEventListener('submit', async e => {
     e.preventDefault();
     let url = e.target.url.value.trim().replace(/\/+$/, '');
@@ -184,10 +184,10 @@ function renderWelcome() {
       renderWelcome();
     } catch { status.textContent = "That address didn't answer like a Hometown Happenings Worker."; }
   });
- 
+
   if (!worker) return;
   const showErr = m => { const el = $('welcomeError'); el.textContent = m; el.hidden = !m; };
- 
+
   $('registerForm').addEventListener('submit', async e => {
     e.preventDefault(); showErr('');
     const f = e.target;
@@ -201,7 +201,7 @@ function renderWelcome() {
       } catch (err) { showErr(errMsg(err)); }
     });
   });
- 
+
   $('signinForm').addEventListener('submit', async e => {
     e.preventDefault(); showErr('');
     const f = e.target;
@@ -214,15 +214,15 @@ function renderWelcome() {
       } catch (err) { showErr(errMsg(err)); }
     });
   });
- 
+
   setupGoogle(showErr);
 }
- 
+
 function showTokenOnce(token) {
   openSettings('account');
   toast('Account created. Save your account token.');
 }
- 
+
 async function setupGoogle(showErr) {
   try {
     const cfg = await api.get('/auth/config');
@@ -237,7 +237,7 @@ async function setupGoogle(showErr) {
   };
   window.gisReady ? init() : window.addEventListener('gis-ready', init, { once: true });
 }
- 
+
 async function googleSignIn(idToken, showErr) {
   try {
     const r = await api.post('/auth/google', { idToken });
@@ -261,24 +261,24 @@ async function googleSignIn(idToken, showErr) {
     api.saveSession(r); state.user = r.user; render();
   } catch (err) { showErr(errMsg(err)); }
 }
- 
+
 // ══════════════════════════════════════════════════════════════════
 // Happenings feed
 // ══════════════════════════════════════════════════════════════════
- 
+
 async function renderFeed() {
   main().innerHTML = `<div class="chips" id="townChips"></div><div id="feed"><p class="muted">Loading…</p></div>
     <button class="btn primary fab" id="btnAdd" type="button">+ Add a happening</button>`;
   $('btnAdd').addEventListener('click', () => openEventForm());
   try { await loadTowns(); } catch (e) { $('feed').innerHTML = `<p class="form-error">${esc(errMsg(e))}</p>`; return; }
- 
+
   if (!state.towns.length) {
     $('btnAdd').hidden = true;
     $('feed').innerHTML = `<div class="empty"><h3>No towns yet</h3><p>Add the towns you care about, then happenings from you and the people you follow show up here.</p>
       <button class="btn primary" type="button" onclick="go('towns')">Add a town</button></div>`;
     return;
   }
- 
+
   const chips = [{ id: '', label: 'All my towns' }, ...state.towns.map(t => ({ id: t.id, label: t.name }))];
   $('townChips').innerHTML = state.towns.length > 1 ? chips.map(c =>
     `<button class="chip" type="button" data-town="${esc(c.id)}" aria-pressed="${c.id === state.townFilter}">${esc(c.label)}</button>`).join('') : '';
@@ -289,7 +289,7 @@ async function renderFeed() {
   };
   await loadFeed();
 }
- 
+
 async function loadFeed() {
   const el = $('feed');
   try {
@@ -298,10 +298,10 @@ async function loadFeed() {
     state.events = events;
     state.feedLoadedAt = Date.now();
   } catch (e) { el.innerHTML = `<p class="form-error">${esc(errMsg(e))}</p>`; return; }
- 
+
   renderFeedList();
 }
- 
+
 // Re-run on a timer too, so events that end while the page is open drop off.
 function renderFeedList() {
   const el = $('feed');
@@ -333,9 +333,9 @@ function renderFeedList() {
   el.onclick = onFeedClick;
   el.onkeydown = e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.event')) { e.preventDefault(); onFeedClick(e); } };
 }
- 
+
 const TOWN_PREVIEW = 5;   // events shown per town in the All-towns view
- 
+
 function dayGroups(events) {
   let html = '', lastDay = '';
   for (const ev of events) {
@@ -350,7 +350,7 @@ function dayGroups(events) {
   }
   return html;
 }
- 
+
 function eventCard(ev, showTown, today) {
   const by = ev.mine ? '<b>you</b>' : `<b>${esc(ev.author.displayName)}</b> @${esc(ev.author.handle)}`;
   const also = ev.alsoFrom?.length ? ` · also ${ev.alsoFrom.map(a => '@' + esc(a.handle)).join(', ')}` : '';
@@ -376,7 +376,7 @@ function eventCard(ev, showTown, today) {
     </div>
   </article>`;
 }
- 
+
 async function onFeedClick(e) {
   const more = e.target.closest('.town-more');
   if (more) {
@@ -387,7 +387,7 @@ async function onFeedClick(e) {
   const card = btn.closest('.event'); const ev = state.events.find(x => x.id === card.dataset.id); if (!ev) return;
   eventAction(btn.dataset.act, ev);
 }
- 
+
 async function eventAction(act, ev) {
   if (act === 'open') return openDetail(ev);
   if (act === 'edit') return openEventForm(ev);
@@ -402,7 +402,7 @@ async function eventAction(act, ev) {
     try { await api.del('/events/' + ev.id); toast('Deleted'); loadFeed(); } catch (err) { toast(errMsg(err)); }
   }
 }
- 
+
 // ── Detail modal ──────────────────────────────────────────────────
 function fmtWhen(ev) {
   const tz = ev.townTz || undefined;
@@ -415,7 +415,7 @@ function fmtWhen(ev) {
   const end = ev.endsAt ? (dayKey(ev.endsAt, ev.townTz) === dayKey(ev.startsAt, ev.townTz) ? ` to ${fmtTime(ev.endsAt, ev.townTz)}` : ` to ${day(ev.endsAt)}, ${fmtTime(ev.endsAt, ev.townTz)}`) : '';
   return `${day(ev.startsAt)}<br>${fmtTime(ev.startsAt, ev.townTz)}${end}`;
 }
- 
+
 function openDetail(ev) {
   const d = $('dlgDetail');
   const by = ev.mine ? 'you' : `${esc(ev.author.displayName)} (@${esc(ev.author.handle)})`;
@@ -447,13 +447,13 @@ function openDetail(ev) {
   $('detailBody').querySelectorAll('[data-act]').forEach(b => b.onclick = () => { d.close(); eventAction(b.dataset.act, ev); });
   d.showModal();
 }
- 
+
 // ── Add / edit ────────────────────────────────────────────────────
 function pad(n) { return String(n).padStart(2, '0'); }
 function toDateInput(t, tz) { const p = parts(t, tz); return `${p.y}-${pad(p.m)}-${pad(p.d)}`; }
 function toTimeInput(t, tz) { const p = parts(t, tz); return `${pad(p.h)}:${pad(p.mi)}`; }
 const townTzOf = id => state.towns.find(t => t.id === id)?.timezone || null;
- 
+
 function openEventForm(ev = null) {
   if (!state.towns.length) return go('towns');
   state.editing = ev;
@@ -476,7 +476,7 @@ function openEventForm(ev = null) {
   f.start.disabled = f.end.disabled = f.allDay.checked;
   $('dlgEvent').showModal();
 }
- 
+
 async function saveEvent(e) {
   e.preventDefault();
   const f = e.target, err = $('eventError');
@@ -502,7 +502,7 @@ async function saveEvent(e) {
     } catch (x) { err.textContent = errMsg(x); err.hidden = false; }
   });
 }
- 
+
 async function sendReport(e) {
   e.preventDefault();
   const f = e.target, ev = state.reporting;
@@ -511,11 +511,11 @@ async function sendReport(e) {
     $('dlgReport').close(); toast('Thanks. We\'ll take a look.');
   } catch (x) { toast(errMsg(x)); }
 }
- 
+
 // ══════════════════════════════════════════════════════════════════
 // My towns
 // ══════════════════════════════════════════════════════════════════
- 
+
 async function renderTowns() {
   main().innerHTML = `
     <section class="panel">
@@ -531,7 +531,7 @@ async function renderTowns() {
     </section>
     <div class="section-head"><h2>My towns</h2></div>
     <section class="panel"><ul class="list" id="townList"><li class="muted">Loading…</li></ul></section>`;
- 
+
   const f = $('townForm');
   let timer;
   const suggest = () => {
@@ -564,10 +564,10 @@ async function renderTowns() {
       } catch (x) { toast(errMsg(x)); }
     });
   });
- 
+
   try { await loadTowns(); } catch (e) { $('townList').innerHTML = `<li class="form-error">${esc(errMsg(e))}</li>`; return; }
   $('townList').innerHTML = state.towns.length ? state.towns.map(t => `
-    <li data-id="${esc(t.id)}"><div class="main"><b>${esc(t.label)}</b><div class="sub">${esc(t.timezone || '')}</div></div>
+    <li data-id="${esc(t.id)}"><div class="main"><b>${esc(t.label)}</b><div class="sub">${t.kind === 'region' ? 'Region catch-all: events from regional sources that name none of the towns · ' : ''}${esc(t.timezone || '')}</div></div>
       <span><button class="btn small" data-act="view">See happenings</button> <button class="linkish danger" data-act="remove">Remove</button></span></li>`).join('')
     : '<li class="muted">No towns yet. Add the place you live, and anywhere else you like to keep tabs on.</li>';
   $('townList').onclick = async e => {
@@ -578,18 +578,18 @@ async function renderTowns() {
     try { await api.del('/me/towns/' + id); renderTowns(); } catch (x) { toast(errMsg(x)); }
   };
 }
- 
+
 // ══════════════════════════════════════════════════════════════════
 // People
 // ══════════════════════════════════════════════════════════════════
- 
+
 function personRow(u) {
   const btn = u.isMe ? '<span class="muted">You</span>'
     : `<button class="btn small ${u.isFollowing ? '' : 'primary'}" data-act="${u.isFollowing ? 'unfollow' : 'follow'}">${u.isFollowing ? 'Following' : 'Follow'}</button>`;
   return `<li data-handle="${esc(u.handle)}"><div class="person"><span class="avatar" aria-hidden="true">${esc(initials(u))}</span>
     <div class="main"><b>${esc(u.displayName)}</b><div class="sub">@${esc(u.handle)}</div></div></div>${btn}</li>`;
 }
- 
+
 async function renderPeople() {
   main().innerHTML = `
     <section class="panel">
@@ -603,7 +603,7 @@ async function renderPeople() {
       <button role="tab" aria-selected="false" data-tab="followers">Followers</button>
     </div>
     <section class="panel"><ul class="list" id="peopleList"><li class="muted">Loading…</li></ul></section>`;
- 
+
   let timer;
   $('peopleQ').addEventListener('input', e => {
     clearTimeout(timer);
@@ -616,7 +616,7 @@ async function renderPeople() {
       } catch (x) { $('peopleResults').innerHTML = `<li class="form-error">${esc(errMsg(x))}</li>`; }
     }, 250);
   });
- 
+
   let tab = 'following';
   const loadList = async () => {
     try {
@@ -646,19 +646,20 @@ async function renderPeople() {
   $('peopleResults').onclick = onClick; $('peopleList').onclick = onClick;
   loadList();
 }
- 
+
 // ══════════════════════════════════════════════════════════════════
 // Sources
 // ══════════════════════════════════════════════════════════════════
- 
+
 function checkResultHtml(r, ok, tz) {
   const day = t => { const p = parts(t, tz); return new Date(Date.UTC(p.y, p.m - 1, p.d, 12)).toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'UTC' }); };
   const sample = (r.sample || []).map(s => `<li>${esc(day(s.startsAt))}${s.allDay ? '' : ' ' + esc(fmtTime(s.startsAt, tz))} · ${esc(s.title)}</li>`).join('');
   return `<div class="check-result ${ok ? 'ok' : 'bad'}"><b>${ok ? '✓ Works.' : '✗ Not added.'}</b> ${esc(r.message)}
     ${r.url && r.discoveredFrom ? `<div class="muted" style="font-size:14px">Using ${esc(r.url)}</div>` : ''}
+    ${r.towns?.length ? `<div class="muted" style="font-size:14px">Places that name none of the towns stay in the region. Use <b>Places</b> under My sources to send a venue (like a branch library) to its town.</div>` : ''}
     ${sample ? `<ul>${sample}</ul>` : ''}</div>`;
 }
- 
+
 async function renderSources() {
   main().innerHTML = `
     <section class="panel">
@@ -666,6 +667,13 @@ async function renderSources() {
       <p class="muted" style="margin-top:-6px">Paste a town calendar's iCal (.ics), RSS feed, or events page. We test it right away and only keep it if real upcoming events come out. Imported events show up for you and the people who follow you.</p>
       <form id="sourceForm">
         <label>Town <select name="townId" required></select></label>
+        <div id="newRegion" hidden>
+          <p class="muted" style="margin:0 0 6px">A region is for sites that cover several towns, like a county library system. Each event goes to the town its location names (any town in that state on Hometown Happenings). The rest stay in the region. When someone adds a matching town later, its events move there.</p>
+          <div class="row">
+            <label>Region name <input name="regionName" maxlength="80" placeholder="Cherokee County area"></label>
+            <label class="time">State <input name="regionState" maxlength="40" placeholder="GA" style="text-transform:uppercase"></label>
+          </div>
+        </div>
         <label>Address <input name="url" type="url" required placeholder="https://www.yourtown.gov/calendar.ics"></label>
         <label>Name <input name="label" maxlength="100" placeholder="Optional, e.g. Village calendar"></label>
         <div class="actions" style="justify-content:flex-start">
@@ -677,19 +685,35 @@ async function renderSources() {
     </section>
     <div class="section-head"><h2>My sources</h2></div>
     <section class="panel"><ul class="list" id="sourceList"><li class="muted">Loading…</li></ul></section>`;
- 
+
   try { await loadTowns(); } catch (e) { toast(errMsg(e)); }
   const f = $('sourceForm');
   if (!state.towns.length) {
     f.innerHTML = `<p>Add a town first. <button class="btn small" type="button" onclick="go('towns')">Add a town</button></p>`;
   } else {
-    f.townId.innerHTML = state.towns.map(t => `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join('');
+    const fillTowns = () => {
+      f.townId.innerHTML = state.towns.map(t => `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join('')
+        + '<option value="__region">＋ New region (covers several towns)…</option>';
+    };
+    fillTowns();
     if (state.townFilter) f.townId.value = state.townFilter;
+    const isNewRegion = () => f.townId.value === '__region';
+    const syncRegion = () => {
+      $('newRegion').hidden = !isNewRegion();
+      f.regionName.required = f.regionState.required = isNewRegion();
+      if (isNewRegion() && !f.regionState.value) f.regionState.value = state.towns.find(t => t.kind !== 'region')?.region || '';
+    };
+    f.townId.addEventListener('change', syncRegion); syncRegion();
     const run = async (add, btn) => {
       if (!f.reportValidity()) return;
       $('srcResult').innerHTML = '<p class="muted">Checking the source… this can take a few seconds.</p>';
       await withBusy(btn, async () => {
         try {
+          if (isNewRegion()) {
+            const { town } = await api.post('/me/towns', { name: f.regionName.value, region: f.regionState.value, kind: 'region', timezone: browserTz() });
+            await loadTowns(); fillTowns(); f.townId.value = town.id; syncRegion();
+            f.regionName.value = '';
+          }
           if (add) {
             const r = await api.post('/sources', { townId: f.townId.value, url: f.url.value, label: f.label.value });
             $('srcResult').innerHTML = checkResultHtml(r.result, true, townTzOf(f.townId.value));
@@ -710,7 +734,7 @@ async function renderSources() {
   }
   loadSources();
 }
- 
+
 async function loadSources() {
   const el = $('sourceList');
   try {
@@ -721,16 +745,17 @@ async function loadSources() {
         : `<span class="tag warn">Failing</span>`;
       const checked = s.lastCheckedAt ? `checked ${new Date(s.lastCheckedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : '';
       return `<li data-id="${esc(s.id)}"><div class="main"><b>${esc(s.label)}</b> ${status}
-          <div class="sub">${esc(s.townName)} · ${esc({ ical: 'iCal', rss: 'RSS', json: 'Calendar data', html: 'Web page' }[s.kind] || s.kind)} · ${esc(checked)}</div>
+          <div class="sub">${esc(s.townName)}${s.regional ? ' (region)' : ''} · ${esc({ ical: 'iCal', rss: 'RSS', json: 'Calendar data', html: 'Web page' }[s.kind] || s.kind)} · ${esc(checked)}</div>
           <div class="sub">${esc(s.url)}</div>
           ${s.lastError && s.status !== 'ok' ? `<div class="sub" style="color:var(--accent)">${esc(s.lastError)}</div>` : ''}
           ${s.detailsBlocked ? `<div class="sub">This site doesn't allow automated access to its event pages, so its events show title, time and link only.</div>` : ''}</div>
-        <span><button class="btn small" data-act="refresh">Refresh</button> <button class="linkish danger" data-act="delete">Remove</button></span></li>`;
+        <span>${s.regional ? '<button class="btn small ghost" data-act="places">Places</button> ' : ''}<button class="btn small" data-act="refresh">Refresh</button> <button class="linkish danger" data-act="delete">Remove</button></span></li>`;
     }).join('') : '<li class="muted">No sources yet.</li>';
   } catch (x) { el.innerHTML = `<li class="form-error">${esc(errMsg(x))}</li>`; return; }
   el.onclick = async e => {
     const b = e.target.closest('[data-act]'); if (!b) return;
     const id = b.closest('li').dataset.id;
+    if (b.dataset.act === 'places') return togglePlaces(b.closest('li'), id);
     if (b.dataset.act === 'delete') {
       if (!confirm('Remove this source? Events imported from it are removed too.')) return;
       try { await api.del('/sources/' + id); toast('Source removed'); loadSources(); } catch (x) { toast(errMsg(x)); }
@@ -749,11 +774,38 @@ async function loadSources() {
     }
   };
 }
- 
+
+// A regional source's venues and the town each one goes to.
+async function togglePlaces(li, id) {
+  const open = li.nextElementSibling?.classList.contains('places-row');
+  if (open) { li.nextElementSibling.remove(); return; }
+  const row = document.createElement('li');
+  row.className = 'places-row';
+  row.innerHTML = '<p class="muted">Loading places…</p>';
+  li.after(row);
+  const draw = d => {
+    const opts = sel => `<option value="">${esc(d.region.name)} (catch-all)</option>` +
+      d.towns.map(t => `<option value="${esc(t.id)}"${t.id === sel ? ' selected' : ''}>${esc(t.name)}</option>`).join('');
+    row.innerHTML = `<div class="main">
+      <p class="muted" style="margin:0 0 8px">Upcoming events by venue. Matched by town name automatically; pick a town to send a venue's events there. Only towns in ${esc(d.region.region)} that someone has added are listed.</p>
+      <table class="places">${d.places.map(p => `<tr data-place="${esc(p.place)}"><td>${esc(p.place || '(no location)')} <span class="muted">· ${p.count}</span></td>
+        <td>${p.place ? `<select>${opts(p.townId)}</select>${p.how === 'name' ? ' <span class="muted" title="The location names this town">auto</span>' : ''}` : ''}</td></tr>`).join('')
+        || '<tr><td class="muted">No upcoming events.</td></tr>'}</table></div>`;
+  };
+  try { draw(await api.get(`/sources/${id}/places`)); }
+  catch (x) { row.innerHTML = `<p class="form-error">${esc(errMsg(x))}</p>`; return; }
+  row.onchange = async e => {
+    const tr = e.target.closest('tr[data-place]'); if (!tr) return;
+    e.target.disabled = true;
+    try { draw(await api.put(`/sources/${id}/places`, { place: tr.dataset.place, townId: e.target.value || null })); toast('Saved'); }
+    catch (x) { toast(errMsg(x)); e.target.disabled = false; }
+  };
+}
+
 // ══════════════════════════════════════════════════════════════════
 // Look: colourway and light/dark (this browser only)
 // ══════════════════════════════════════════════════════════════════
- 
+
 // [key, name, tagline] — keys match [data-scheme] blocks in styles.css.
 const SCHEMES = [
   ['summer',   'Summer',         'Forest, Cream & Tomato'],
@@ -780,11 +832,11 @@ function applyLook() {
   const band = getComputedStyle(document.querySelector('header.band')).backgroundColor;
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', band);
 }
- 
+
 // ══════════════════════════════════════════════════════════════════
 // Settings
 // ══════════════════════════════════════════════════════════════════
- 
+
 function openSettings(tab = 'account') {
   const d = $('dlgSettings'), body = $('settingsBody');
   const u = state.user || {};
@@ -798,7 +850,7 @@ function openSettings(tab = 'account') {
   body.querySelector('[data-close]').onclick = () => d.close();
   body.querySelector('.tabs').onclick = e => { const b = e.target.closest('[data-tab]'); if (b) openSettings(b.dataset.tab); };
   const pane = $('settingsPane');
- 
+
   if (tab === 'account') {
     pane.innerHTML = `
       <p><b>@${esc(u.handle)}</b></p>
@@ -835,7 +887,7 @@ function openSettings(tab = 'account') {
       try { await api.del('/me'); api.clearSession(); state.user = null; d.close(); render(); toast('Account deleted'); } catch (x) { toast(errMsg(x)); }
     };
   }
- 
+
   if (tab === 'look') {
     const cur = look.scheme(), mode = look.mode();
     pane.innerHTML = `
@@ -857,7 +909,7 @@ function openSettings(tab = 'account') {
       if (m) { localStorage.setItem(LOOK_KEYS.mode, m.dataset.mode); applyLook(); pane.querySelectorAll('.seg [data-mode]').forEach(x => x.setAttribute('aria-pressed', String(x === m))); }
     };
   }
- 
+
   if (tab === 'server') {
     pane.innerHTML = `
       <form id="srvForm"><label>Worker URL <input name="url" type="url" required value="${esc(api.base())}"></label>
@@ -870,7 +922,7 @@ function openSettings(tab = 'account') {
       api.clearSession(); store.set('worker', url); state.user = null; d.close(); render();
     };
   }
- 
+
   if (tab === 'reports') {
     pane.innerHTML = '<p class="muted">Loading…</p>';
     api.get('/admin/reports').then(({ reports }) => {
@@ -888,10 +940,10 @@ function openSettings(tab = 'account') {
       };
     }).catch(x => { pane.innerHTML = `<p class="form-error">${esc(errMsg(x))}</p>`; });
   }
- 
+
   if (!d.open) d.showModal();
 }
- 
+
 // Keep the feed current while the page is open: drop ended events every
 // minute, and reload from the Worker every 15 minutes or when the tab comes back.
 setInterval(() => {
@@ -902,7 +954,6 @@ document.addEventListener('visibilitychange', () => {
       Date.now() - (state.feedLoadedAt || 0) > 15 * 60e3) loadFeed();
 });
 setInterval(() => { if (state.view === 'feed' && document.visibilityState === 'visible' && api.signedIn() && $('feed')) loadFeed(); }, 15 * 60e3);
- 
+
 window.go = go;
 boot();
- 
