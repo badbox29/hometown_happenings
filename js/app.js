@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = '0.9.1';
+const APP_VERSION = '0.9.2';
 
 // ── Helpers ───────────────────────────────────────────────────────
 const $   = id => document.getElementById(id);
@@ -746,13 +746,20 @@ async function loadSources() {
   const el = $('sourceList');
   try {
     const { sources } = await api.get('/me/sources');
+    // Grouped under a heading per town or region, towns A–Z, regions after them.
+    const key = s => `${s.regional ? 1 : 0}|${(s.townName || '').toLowerCase()}|${s.townId}`;
+    sources.sort((a, b) => key(a).localeCompare(key(b)) || (a.label || '').localeCompare(b.label || ''));
+    let lastTown = null;
     el.innerHTML = sources.length ? sources.map(s => {
+      const head = s.townId !== lastTown
+        ? `<li class="group-head"><h3>${esc(s.townName)}${s.regional ? ' <span class="tag">Region</span>' : ''}</h3></li>` : '';
+      lastTown = s.townId;
       const status = s.status === 'ok' ? `<span class="tag ok">${s.lastCount} upcoming</span>`
         : s.status === 'paused' ? '<span class="tag warn">Paused after repeated failures</span>'
         : `<span class="tag warn">Failing</span>`;
       const checked = s.lastCheckedAt ? `checked ${new Date(s.lastCheckedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : '';
-      return `<li data-id="${esc(s.id)}"><div class="main"><b>${esc(s.label)}</b> ${status}
-          <div class="sub">${esc(s.townName)}${s.regional ? ' (region)' : ''} · ${esc({ ical: 'iCal', rss: 'RSS', json: 'Calendar data', html: 'Web page', ai: 'AI reading', sitemap: 'Sitemap' }[s.kind] || s.kind)} · ${esc(checked)}</div>
+      return head + `<li data-id="${esc(s.id)}"><div class="main"><b>${esc(s.label)}</b> ${status}
+          <div class="sub">${esc({ ical: 'iCal', rss: 'RSS', json: 'Calendar data', html: 'Web page', ai: 'AI reading', sitemap: 'Sitemap' }[s.kind] || s.kind)} · ${esc(checked)}</div>
           <div class="sub">${esc(s.url)}</div>
           ${s.lastError && s.status !== 'ok' ? `<div class="sub" style="color:var(--accent)">${esc(s.lastError)}</div>` : ''}
           ${s.detailsBlocked ? `<div class="sub">This site doesn't allow automated access to its event pages, so its events show title, time and link only.</div>` : ''}</div>
