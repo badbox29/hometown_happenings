@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = '0.9.0';
+const APP_VERSION = '0.9.1';
 
 // ── Helpers ───────────────────────────────────────────────────────
 const $   = id => document.getElementById(id);
@@ -752,7 +752,7 @@ async function loadSources() {
         : `<span class="tag warn">Failing</span>`;
       const checked = s.lastCheckedAt ? `checked ${new Date(s.lastCheckedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : '';
       return `<li data-id="${esc(s.id)}"><div class="main"><b>${esc(s.label)}</b> ${status}
-          <div class="sub">${esc(s.townName)}${s.regional ? ' (region)' : ''} · ${esc({ ical: 'iCal', rss: 'RSS', json: 'Calendar data', html: 'Web page', ai: 'AI reading' }[s.kind] || s.kind)} · ${esc(checked)}</div>
+          <div class="sub">${esc(s.townName)}${s.regional ? ' (region)' : ''} · ${esc({ ical: 'iCal', rss: 'RSS', json: 'Calendar data', html: 'Web page', ai: 'AI reading', sitemap: 'Sitemap' }[s.kind] || s.kind)} · ${esc(checked)}</div>
           <div class="sub">${esc(s.url)}</div>
           ${s.lastError && s.status !== 'ok' ? `<div class="sub" style="color:var(--accent)">${esc(s.lastError)}</div>` : ''}
           ${s.detailsBlocked ? `<div class="sub">This site doesn't allow automated access to its event pages, so its events show title, time and link only.</div>` : ''}</div>
