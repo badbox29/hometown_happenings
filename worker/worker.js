@@ -27,7 +27,7 @@
  * it as `Authorization: Bearer …`.
  */
 
-const APP_VERSION           = '0.8.0';
+const APP_VERSION           = '0.8.1';
 const SESSION_TOUCH_MS      = 60 * 60 * 1000;     // update last_seen at most hourly
 const REPORT_HIDE_THRESHOLD = 3;                  // distinct reporters before auto-hide
 const SOURCE_REFRESH_HOURS  = 12;
@@ -1432,13 +1432,98 @@ async function checkLibCal(pageUrl, pageText, tz, town, budget) {
   return { ...sub, discoveredFrom: pageUrl, message: `${note} ${sub.message}` };
 }
 
+// I'm Going Calendar (imgoingcalendar.com), used by visitor bureaus. Pages
+// embed it as <div id="imgoingcalendar-wrapper" route="/<Hub>/events">; the
+// widget reads the hub's public event list from its API as JSON.
+function imgoingFeed(text, pageUrl) {
+  let hub = (String(text || '').match(/id=["']imgoingcalendar-wrapper["'][^>]*\broute=["']\/([A-Za-z0-9_-]+)\//) || [])[1];
+  if (!hub) { try { const u = new URL(pageUrl); if (/(^|\.)imgoingcalendar\.com$/i.test(u.hostname) && u.hostname !== 'api.imgoingcalendar.com') hub = u.pathname.split('/')[1]; } catch {} }
+  return hub && /^[A-Za-z0-9_-]+$/.test(hub) ? `https://api.imgoingcalendar.com/api/visitors/${hub}/events` : null;
+}
+const isImgoingApi = s => /^https:\/\/api\.imgoingcalendar\.com\/api\/visitors\/[A-Za-z0-9_-]+\/events/.test(s);
+// One event per day it happens on: a workshop with 4 sessions a day shows
+// once a day, from the first session to the last.
+function parseImgoing(text, apiUrl, tz) {
+  let data; try { data = JSON.parse(text); } catch { return []; }
+  if (!Array.isArray(data)) return [];
+  const hub = (String(apiUrl).match(/\/visitors\/([A-Za-z0-9_-]+)\//) || [])[1] || '';
+  const out = [];
+  const dayKey = ms => { try { return new Intl.DateTimeFormat('en-CA', { timeZone: tz || 'UTC' }).format(new Date(ms)); } catch { return new Date(ms).toISOString().slice(0, 10); } };
+  for (const e of data) {
+    if (!e || e.isCancelled || e.isRemoved || e.isBlocked || e.isApproved === false) continue;
+    const title = String(e.title || e.name || '').trim();
+    if (!title) continue;
+    const times = (Array.isArray(e.eventTimes) && e.eventTimes.length ? e.eventTimes : [{ startTime: e.startTime, endTime: e.endTime }])
+      .map(t => ({ s: Date.parse(t.startTime), e: t.endTime ? Date.parse(t.endTime) : null, allDay: !!t.isAllDay }))
+      .filter(t => Number.isFinite(t.s));
+    const days = new Map();
+    for (const t of times) {
+      const k = t.allDay ? `a${t.s}` : dayKey(t.s);
+      const d = days.get(k);
+      if (!d) days.set(k, { ...t });
+      else { d.s = Math.min(d.s, t.s); d.e = Math.max(d.e || t.s, t.e || t.s); }
+    }
+    const venue = String(e.venueInfo?.name || e.venue || '').trim();
+    const addr = String(e.address?.address || '').trim();
+    const location = venue && addr && !addr.toLowerCase().includes(venue.toLowerCase()) ? `${venue}, ${addr}` : (venue || addr);
+    const url = e.eventLink || e.ticketUri || (e._id && hub ? `https://imgoingcalendar.com/${hub}/events/${e._id}` : null);
+    for (const [k, t] of days) {
+      out.push({
+        externalId: `imgoing:${e._id || title}:${k}`, title, description: stripTags(e.description || ''),
+        location, url: /^https?:\/\//.test(url || '') ? url : null,
+        startsAt: t.s, endsAt: t.e && t.e > t.s ? t.e : null, allDay: t.allDay,
+      });
+    }
+  }
+  return out;
+}
+
+// A list page whose events are only links to their own pages (e.g. Explore
+// Canton): read up to a few of those pages and keep the ones that describe an
+// event (JSON-LD / microdata). Links are same-site pages below the list's own
+// path, like /events/<name>/.
+const EVENT_LINKS_MAX = 12;
+function eventPageLinks(text, pageUrl) {
+  const base = new URL(pageUrl);
+  const dir = base.pathname.endsWith('/') ? base.pathname : base.pathname.replace(/[^/]*$/, '');
+  const site = h => h.toLowerCase().replace(/^www\./, '');
+  const out = [];
+  for (const m of text.matchAll(/<a\b[^>]*href=["']([^"'#]+)["']/gi)) {
+    let u; try { u = new URL(decodeEntities(m[1]), base); } catch { continue; }
+    if (site(u.hostname) !== site(base.hostname) || !/^https?:$/.test(u.protocol)) continue;
+    const p = u.pathname;
+    const below = dir.length > 1 && p.startsWith(dir) && p.length > dir.length + 1;
+    if (!below && !/\/events?\/[^/]+/.test(p)) continue;
+    if (/\/(submit|add|category|categories|tag|tags|page|feed|calendar|search|login|register)(-[a-z-]*)?\/?$/i.test(p)) continue;
+    u.hash = '';
+    const s = u.toString();
+    if (s !== base.toString() && !out.includes(s)) out.push(s);
+  }
+  return out.slice(0, EVENT_LINKS_MAX);
+}
+async function eventsFromLinkedPages(text, pageUrl, tz, budget) {
+  const links = eventPageLinks(text, pageUrl);
+  const events = []; let misses = 0;
+  for (const link of links) {
+    if (budget.left <= 3 || misses >= 4 && !events.length) break;
+    let got; try { got = await fetchText(link, budget); } catch { misses++; continue; }
+    const evs = parseHtml(got.text, got.finalUrl, tz);
+    if (!evs.length) { misses++; continue; }
+    for (const e of evs) { e.url = e.url || got.finalUrl; if (!events.some(x => x.title === e.title && x.startsAt === e.startsAt)) events.push(e); }
+  }
+  return { events, tried: links.length };
+}
+
+// Some sites fill the place with the event's own name ("Rink on the River, Rink on the River").
+const junkLocation = e => { const t = String(e.title || '').trim().toLowerCase(); return !!t && String(e.location || '').split(',').every(p => p.trim().toLowerCase() === t); };
+
 // Normalise, keep upcoming, drop junk. Returns { events, total, past }.
 function usefulEvents(raw) {
   const t0 = now(), t1 = now() + IMPORT_HORIZON_DAYS * 86400e3;
   const clean = raw.map(e => ({
     ...e,
     title: clip(e.title, LEN.title), description: clip(e.description, LEN.description),
-    location: clip(e.location, LEN.location), url: e.url ? cleanUrl(e.url) : null,
+    location: clip(junkLocation(e) ? null : e.location, LEN.location), url: e.url ? cleanUrl(e.url) : null,
   })).filter(e => e.title && Number.isFinite(e.startsAt));
   const upcoming = clean.filter(e => effectiveEnd(e) >= t0 && e.startsAt <= t1)
     .sort((a, b) => a.startsAt - b.startsAt).slice(0, MAX_IMPORT_EVENTS);
@@ -1461,6 +1546,12 @@ async function checkSource(rawUrl, tz, depth = 0, budget = newBudget(FETCH_BUDGE
     return { ok: false, url, kind: null, message: msg, count: 0, total: 0, past: 0, sample: [], events: [] };
   }
   const kind = detectKind(got.text, got.contentType);
+  // An I'm Going Calendar widget (or its own page): use the hub's event data.
+  const igFeed = depth === 0 && kind === 'html' ? imgoingFeed(got.text, got.finalUrl) : null;
+  if (igFeed) {
+    try { const sub = await checkSource(igFeed, tz, 1, budget); if (sub.ok) return { ...sub, discoveredFrom: url, message: `That page shows an I'm Going Calendar, so I used its event list. ${sub.message}` }; }
+    catch (e) { console.error('[source] imgoing', e?.message); }
+  }
   // A LibCal calendar page or widget: use the site's iCal feed instead.
   if (depth === 0 && kind === 'html' && isLibCal(got.finalUrl)) {
     try { const lc = await checkLibCal(got.finalUrl, got.text, tz, town, budget); if (lc?.ok) return lc; }
@@ -1469,7 +1560,8 @@ async function checkSource(rawUrl, tz, depth = 0, budget = newBudget(FETCH_BUDGE
   let raw = [];
   try {
     raw = kind === 'ical' ? parseIcal(got.text, tz) : kind === 'rss' ? parseFeed(got.text, tz)
-        : kind === 'json' ? parseJsonFeed(got.text, got.finalUrl, tz) : parseHtml(got.text, got.finalUrl, tz);
+        : kind === 'json' ? (isImgoingApi(got.finalUrl) ? parseImgoing(got.text, got.finalUrl, tz) : parseJsonFeed(got.text, got.finalUrl, tz))
+        : parseHtml(got.text, got.finalUrl, tz);
   } catch (e) { console.error('[source] parse', e); }
 
   // Paginated event lists: follow "Next page" a few times while pages keep
@@ -1507,17 +1599,27 @@ async function checkSource(rawUrl, tz, depth = 0, budget = newBudget(FETCH_BUDGE
       if (sub?.ok) return { ...sub, discoveredFrom: url, message: `That page shows its calendar from ${new URL(src).hostname}, so I used that. ${sub.message}` };
     }
   }
+  // Last try: the list only links to each event's own page. Saved sources
+  // keep the list's address, so refreshes (depth 1) come back here too.
+  let linked = null;
+  if (!events.length && kind === 'html' && budget.left > 4) {
+    try {
+      const r = await eventsFromLinkedPages(got.text, got.finalUrl, tz, budget);
+      if (r.events.length) { linked = r; const u = usefulEvents(r.events); events.push(...u.events); }
+    } catch (e) { console.error('[source] linked pages', e?.message); }
+  }
 
   const kindName = { ical: 'iCal calendar', rss: 'RSS/Atom feed', json: 'calendar data feed', html: 'web page' }[kind];
   let message;
-  if (events.length) message = `${kindName}: found ${events.length} upcoming event${events.length === 1 ? '' : 's'}.`;
+  if (events.length && linked) message = `Web page: read ${linked.events.length} event page${linked.events.length === 1 ? '' : 's'} linked from the list and found ${events.length} upcoming event${events.length === 1 ? '' : 's'}.`;
+  else if (events.length) message = `${kindName}: found ${events.length} upcoming event${events.length === 1 ? '' : 's'}.`;
   else if (past && !events.length) message = `${kindName}: only past events (${past}). Nothing upcoming to import.`;
   else if (kind === 'rss' && /<(item|entry)\b/i.test(got.text)) message = 'This feed has posts, but none of them carry an event date. Look for the calendar\'s own RSS or iCal link instead.';
   else if (kind === 'html') message = "Couldn't find any events on this page. Look for an \"iCal\", \"Subscribe\" or \"RSS\" link on the town's calendar and try that address instead.";
   else message = `${kindName}: no usable events found.`;
 
   return {
-    ok: events.length > 0, url, kind, message, count: events.length, total, past,
+    ok: events.length > 0, url, kind, message, count: events.length, total, past, linked: !!linked,
     sample: events.slice(0, 5).map(e => ({ title: e.title, startsAt: e.startsAt, allDay: e.allDay, location: e.location })),
     events,
   };
@@ -1629,7 +1731,7 @@ async function refreshSource(env, source, budget = newBudget(FETCH_BUDGET_REQUES
   const t = now();
   if (result.ok) {
     let blockedAt = source.details_blocked_at || null;
-    if (result.kind === 'html') {
+    if (result.kind === 'html' && !result.linked) {
       const known = await knownDetails(env, source.id);
       const waiting = blockedAt && t - blockedAt < DETAILS_RETRY_MS;
       // While a site is refusing, only reuse details already saved (no fetches).
@@ -1671,7 +1773,7 @@ async function handleSources(request, env, path, me) {
     const budget = newBudget(FETCH_BUDGET_REQUEST);
     const town = body.townId ? await townName(env, String(body.townId)) : null;
     const { events, ...result } = await checkSource(body.url, tz, 0, budget, town);
-    if (result.ok && result.kind === 'html') {
+    if (result.ok && result.kind === 'html' && !result.linked) {
       const sample = events.slice(0, DETAIL_FETCHES_CHECK);
       result.details = await enrichFromDetails(sample, result.url, tz, budget, null, DETAIL_FETCHES_CHECK);
       result.message += detailsSummary(result.details);
@@ -1706,7 +1808,7 @@ async function handleSources(request, env, path, me) {
     const t = now();
     const source = { id: newId(), town_id: townId, user_id: me.id, url: result.url, kind: result.kind,
       label: clip(body.label, LEN.label) || new URL(result.url).hostname.replace(/^www\./, '') };
-    if (result.kind === 'html') {
+    if (result.kind === 'html' && !result.linked) {
       publicResult.details = await enrichFromDetails(events, result.url, tz, budget, null, DETAIL_FETCHES_ADD);
       publicResult.message += detailsSummary(publicResult.details);
     }
