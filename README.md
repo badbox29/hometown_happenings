@@ -28,9 +28,15 @@ No build tools, no npm, no framework. Static files on GitHub Pages and a Cloudfl
 | JSON feed | FullCalendar-style event arrays (`title`, `start`, `end`, `allDay`, `rrule`, `duration`). Revize city sites (e.g. Woodstock, GA): paste the calendar page (`…/calendar.php`) and the check finds the site's `revizeCalendar/calendar_data_handler.php` feed itself, including repeating meetings and skipped dates |
 | Web page | schema.org `Event` in JSON-LD (including `@graph` and subtypes like `MusicEvent`), or microdata (schema.org or the older data-vocabulary.org, which Granicus govAccess city sites use, e.g. Canton, GA's events list). Paginated lists are followed through "Next page" (up to 6 pages). When a list has no place or description (Granicus lists don't), the check reads each event's own details on the same site to fill them in (Granicus: the per-event iCal file `…/Calendar/Event/ICalendar?ID=…`, since its pages fill details in with scripts; otherwise the event page or a calendar file it links to): up to 15 pages per refresh, a few at a time, and each page is read once and remembered, so later refreshes only read pages for new events. If a site refuses its event pages (a block or challenge page instead of the event), the source stops after 3 tries, shows "This site doesn't allow automated access to its event pages", and asks again only once a day. The Worker identifies itself honestly as `HometownHappenings/<version>` and doesn't try to get around bot protection. If the page has no events but links to a calendar or feed, the check follows that link and uses it |
 | Embedded calendar | When a page shows its calendar inside an embed (an `<iframe>`, or a Wix "Embed HTML" box, whose address the check reads from the page's Wix settings file on `siteassets.parastorage.com`), the check opens the embed instead |
+| I'm Going Calendar | Visitor-bureau sites that embed an I'm Going Calendar widget (e.g. Visit Woodstock GA's `/events/`), or the calendar's own `imgoingcalendar.com/<Hub>/events` page. The check reads the hub's public event list (`api.imgoingcalendar.com/api/visitors/<Hub>/events`); events with several sessions a day show once per day |
+| Linked event pages | A list page whose events are only links (e.g. Explore Canton GA's `/events/`): the check opens up to 12 same-site links below the list's address (like `/events/<name>/`) and keeps the ones whose page describes an event in JSON-LD or microdata. Each refresh reads them again |
 | LibCal (library calendars) | Any `*.libcal.com` calendar page or widget, or a page that embeds one (e.g. Sequoyah Regional Library's Wix events page). The check uses the site's iCal feed (`/ical_subscribe.php?src=p&cid=…`). If one branch's name contains the town's name, only that branch is imported (`&cam=…`); otherwise every branch is. To pick a branch yourself, paste the LibCal address with `?cam=<branch number>`, e.g. `https://seqlib.libcal.com/calendar?cam=8169` for R.T. Jones in Canton |
 
 A source passes only if it yields at least one event that hasn't ended yet and starts within a year (same "ended" rule as the feed). When a refresh later fails, the source is marked **Failing**; after 10 failures in a row it's **Paused**. Upcoming imported events that disappear from the source are removed on the next refresh.
+
+### AI reading (optional)
+
+When a page loads fine but has no calendar format the check understands, the result offers **Try reading it with AI** (only if the Worker has the `AI` binding). The page's visible text goes to a Workers AI model, which lists the dated events it sees. You get a preview first and nothing is saved until you press **Looks right: add these events**. Guard rails: it never runs on a site that refused the Worker or showed a bot check; every title the model returns must appear in the page's own text, or it's dropped; the preview reading is reused when you add (no second charge); and on refresh the model only runs again if the page's text changed. Pages whose events are drawn in by a script have almost no text and are turned down, since the AI can't see those events either.
 
 ### Regional sources
 
@@ -77,6 +83,8 @@ Everything is done by clicking through [dash.cloudflare.com](https://dash.cloudf
 | Variables and Secrets | Text | `ALLOWED_ORIGINS` | `https://badbox29.github.io` | **Required** |
 | Variables and Secrets | Text | `ADMIN_HANDLES` | extra admin handles, comma-separated | Optional (the first account is already admin) |
 | Variables and Secrets | Text | `GOOGLE_CLIENT_ID` | your Google OAuth client ID | Optional (Google sign-in) |
+| Bindings | Workers AI | `AI` | — | Optional (AI reading of pages no parser understands) |
+| Variables and Secrets | Text | `WORKERS_AI_MODEL` | a model id, e.g. `@cf/meta/llama-3.3-70b-instruct-fp8-fast` | Optional (otherwise picked automatically) |
 | Triggers → Cron Triggers | Cron | — | `0 * * * *` (every hour) | Recommended (source refresh) |
 
 **No KV namespace is needed.** Everything, including rate limits, lives in the one D1 database. No secrets are needed either: none of the values above are sensitive, so plain Text variables are fine.
@@ -98,6 +106,13 @@ Everything is done by clicking through [dash.cloudflare.com](https://dash.cloudf
 
 1. Worker → **Settings → Bindings → Add binding → D1 database**.
 2. Variable name **exactly** `DB`. Pick `hometown-happenings`. **Add Binding** (this redeploys).
+
+### 3b. Turn on AI reading (optional)
+
+1. Worker → **Settings → Bindings → Add binding → Workers AI**.
+2. Variable name **exactly** `AI`. **Add Binding** (this redeploys).
+
+That's all: no API key or secret. The free plan includes 10,000 Workers AI "neurons" a day; the Worker allows itself 14 page readings a day (shared by everyone) to stay inside that. The model is chosen automatically from Cloudflare's current list and saved; if Cloudflare retires it, the Worker switches to the next one by itself. To force a model, add a Text variable `WORKERS_AI_MODEL`.
 
 ### 4. Add variables
 
@@ -143,12 +158,12 @@ All in one D1 database. The `SCHEMA` list at the top of `worker/worker.js` defin
 | `user_towns` | towns on each user's list |
 | `follows` | follower → followee (one-way) |
 | `events` | town, author, optional `source_id` + `external_id` (for re-import upserts), times, `visibility` (`public`/`private`), `hidden` |
-| `sources` | user-added URLs per town, with kind, status, last result and failure count |
+| `sources` | user-added URLs per town, with kind (`ical`, `rss`, `json`, `html`, `ai`), status, last result, failure count, and for AI sources a fingerprint of the page text |
 | `source_places` | regional sources: venue name → town chosen with **Places** |
 | `reports` | one per (event, reporter); open/resolved |
 | `blocks` | blocker → blocked |
 | `rate_limits` | fixed-window counters |
-| `meta` | schema version |
+| `meta` | schema version, the chosen Workers AI model, and AI readings cached for a day |
 
 **The feed rule:** an event shows in your list when its town is on your list **and** either you added it, or it's public, not hidden, and added by someone you follow whom you haven't blocked.
 
