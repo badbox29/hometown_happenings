@@ -253,9 +253,10 @@ section.panel { background: var(--paper); border: 1px solid var(--line); border-
 .check-result.bad { border-color: color-mix(in srgb, var(--red) 50%, var(--line)); background: color-mix(in srgb, var(--red) 7%, var(--paper)); }
 .check-result ul { margin: 6px 0 0; padding-left: 18px; font-size: 14px; }
 .list li.places-row { display: block; padding-top: 0; }
-.list li.group-head { display: block; padding: 18px 0 4px; border-bottom: 2px solid var(--line); }
-.list li.group-head:first-child { padding-top: 0; }
-.list li.group-head h3 { margin: 0; font-size: 17px; display: flex; align-items: center; gap: 8px; }
+.list li.group-head { display: block; padding: 22px 0 6px; border-bottom: 2px solid var(--accent); }
+.list li.group-head:first-child { padding-top: 2px; }
+.list li.group-head h3 { margin: 0; font-size: 19px; color: var(--accent); display: flex; align-items: center; gap: 8px; }
+.list li.group-head .tag { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 10%, var(--paper)); }
 table.places { width: 100%; border-collapse: collapse; font-size: 14px; }
 table.places td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-align: middle; }
 table.places td:last-child { text-align: right; white-space: nowrap; }
