@@ -32,6 +32,12 @@ No build tools, no npm, no framework. Static files on GitHub Pages and a Cloudfl
 
 A source passes only if it yields at least one event that hasn't ended yet and starts within a year (same "ended" rule as the feed). When a refresh later fails, the source is marked **Failing**; after 10 failures in a row it's **Paused**. Upcoming imported events that disappear from the source are removed on the next refresh.
 
+### Regional sources
+
+Some calendars cover several towns (a county library system, a chamber of commerce). On the Sources page pick **＋ New region** in the town list, give it a name and state, and add the source there. Each imported event goes to the town its location names: any town in that state that someone has added to Hometown Happenings, matched as a whole word. Events that name no town stay in the region, which works as a catch-all and shows up in your town list like a town. When anyone adds a new town later, the region's matching events move to it straight away.
+
+Venue names that don't contain a town (e.g. "R.T. Jones Memorial Library" in Canton) can be sent to a town with the **Places** button on the source. That choice is kept per source and applies on every refresh.
+
 ### Accounts
 
 Same idea as Rounds, minus end-to-end encryption (happenings are meant to be seen by followers):
@@ -133,11 +139,12 @@ All in one D1 database. The `SCHEMA` list at the top of `worker/worker.js` defin
 |---|---|
 | `users` | handle (unique, case-insensitive), display name, Google `sub` or account-token fingerprint, `is_admin` (set on the first account) |
 | `sessions` | one row per signed-in device, keyed by the session token's SHA-256 |
-| `towns` | canonical towns: `slug` (`springfield-il-us`) is the dedupe key; optional IANA `timezone` |
+| `towns` | canonical towns: `slug` (`springfield-il-us`) is the dedupe key; optional IANA `timezone`; `kind` is `town` or `region` (a regional source's catch-all) |
 | `user_towns` | towns on each user's list |
 | `follows` | follower → followee (one-way) |
 | `events` | town, author, optional `source_id` + `external_id` (for re-import upserts), times, `visibility` (`public`/`private`), `hidden` |
 | `sources` | user-added URLs per town, with kind, status, last result and failure count |
+| `source_places` | regional sources: venue name → town chosen with **Places** |
 | `reports` | one per (event, reporter); open/resolved |
 | `blocks` | blocker → blocked |
 | `rate_limits` | fixed-window counters |
@@ -175,6 +182,8 @@ All routes except `/`, `/ping` and `/auth/*` need `Authorization: Bearer <sessio
 | `POST` | `/sources` | Self-check, then save and import; `422` with the result if rejected |
 | `GET` | `/me/sources` | My sources |
 | `POST` | `/sources/:id/refresh` | Re-run now |
+| `GET` | `/sources/:id/places` | Regional source: upcoming events per venue and the town each goes to |
+| `PUT` | `/sources/:id/places` | `{place, townId}` sends a venue to a town (`townId: null` = automatic) |
 | `DELETE` | `/sources/:id` | Remove (and its imported events) |
 | `GET` | `/admin/reports` | Open reports (admins) |
 | `POST` | `/admin/events/:id` | `{action: dismiss | hide | delete}` (admins) |
