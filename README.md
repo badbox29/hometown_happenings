@@ -2,7 +2,7 @@
 
 A shared calendar of what's going on around town. Add the towns you care about, post happenings, plug in the town's own calendar, and follow friends: anything they add shows up in your list for every town you've also added.
 
-No build tools, no npm, no framework. Static files on GitHub Pages and a Cloudflare Worker with a D1 database, set up entirely in the Cloudflare dashboard, like [Rounds](https://github.com/badbox29/rounds).
+No build tools, no npm, no framework. Static files on GitHub Pages (or any static host) and a Cloudflare Worker with a D1 database, set up entirely in the Cloudflare dashboard.
 
 ---
 
@@ -25,13 +25,13 @@ No build tools, no npm, no framework. Static files on GitHub Pages and a Cloudfl
 |---|---|
 | iCal | `VEVENT`s with `TZID`, UTC or all-day times, Windows zone names, `EXDATE`, cancelled events skipped, and common repeats (`DAILY`, `WEEKLY` with `BYDAY`, `MONTHLY` by date or "2nd Tuesday", `YEARLY`) expanded a year ahead |
 | RSS / Atom | Items that carry a real event date: `ev:startdate`, `xCal:dtstart`, CivicPlus `calendarEvent:EventDates`/`EventTimes`, Trumba, LiveWhale, or an "Event date:" line in the text. Plain news feeds (only `pubDate`) are rejected with a hint |
-| JSON feed | FullCalendar-style event arrays (`title`, `start`, `end`, `allDay`, `rrule`, `duration`). Revize city sites (e.g. Woodstock, GA): paste the calendar page (`…/calendar.php`) and the check finds the site's `revizeCalendar/calendar_data_handler.php` feed itself, including repeating meetings and skipped dates |
-| Web page | schema.org `Event` in JSON-LD (including `@graph` and subtypes like `MusicEvent`), or microdata (schema.org or the older data-vocabulary.org, which Granicus govAccess city sites use, e.g. Canton, GA's events list). Paginated lists are followed through "Next page" (up to 6 pages). When a list has no place or description (Granicus lists don't), the check reads each event's own details on the same site to fill them in (Granicus: the per-event iCal file `…/Calendar/Event/ICalendar?ID=…`, since its pages fill details in with scripts; otherwise the event page or a calendar file it links to): up to 15 pages per refresh, a few at a time, and each page is read once and remembered, so later refreshes only read pages for new events. If a site refuses its event pages (a block or challenge page instead of the event), the source stops after 3 tries, shows "This site doesn't allow automated access to its event pages", and asks again only once a day. The Worker identifies itself honestly as `HometownHappenings/<version>` and doesn't try to get around bot protection. If the page has no events but links to a calendar or feed, the check follows that link and uses it |
+| JSON feed | FullCalendar-style event arrays (`title`, `start`, `end`, `allDay`, `rrule`, `duration`). Revize CMS calendar pages (`…/calendar.php`): the check finds the site's `/_assets_/plugins/revizeCalendar/calendar_data_handler.php` feed itself, including repeating meetings and skipped dates |
+| Web page | schema.org `Event` in JSON-LD (including `@graph` and subtypes like `MusicEvent`), or microdata (schema.org or the older data-vocabulary.org, which Granicus govAccess city sites use on their event list pages). Paginated lists are followed through "Next page" (up to 6 pages). When a list has no place or description, the check reads each event's own details on the same site to fill them in (Granicus: the per-event iCal file `…/Calendar/Event/ICalendar?ID=…`, since its pages fill details in with scripts; otherwise the event page or a calendar file it links to): up to 15 pages per refresh, a few at a time, and each page is read once and remembered, so later refreshes only read pages for new events. If a site refuses its event pages (a block or challenge page instead of the event), the source stops after 3 tries, shows "This site doesn't allow automated access to its event pages", and asks again only once a day. The Worker identifies itself honestly as `HometownHappenings/<version>` and doesn't try to get around bot protection. If the page has no events but links to a calendar or feed, the check follows that link and uses it |
 | Embedded calendar | When a page shows its calendar inside an embed (an `<iframe>`, or a Wix "Embed HTML" box, whose address the check reads from the page's Wix settings file on `siteassets.parastorage.com`), the check opens the embed instead |
-| I'm Going Calendar | Visitor-bureau sites that embed an I'm Going Calendar widget (e.g. Visit Woodstock GA's `/events/`), or the calendar's own `imgoingcalendar.com/<Hub>/events` page. The check reads the hub's public event list (`api.imgoingcalendar.com/api/visitors/<Hub>/events`); events with several sessions a day show once per day |
-| Linked event pages | A list page whose events are only links (e.g. Explore Canton GA's `/events/`): the check opens up to 12 same-site links below the list's address (like `/events/<name>/`) and keeps the ones whose page describes an event in JSON-LD or microdata. Each refresh reads them again |
-| Sitemap of event pages | Script-built sites whose pages are empty without a browser (e.g. cantonevents.com): if the page has no events, the check tries the site's `/sitemap.xml` (or paste a sitemap address directly), takes the pages under `/events/…`, and reads their JSON-LD, nearest dates first (many put the date at the end of the address, so past ones are skipped unread). 20 pages when added, then 12 new ones per refresh; pages already read are remembered, and events stay as long as their page is still listed |
-| LibCal (library calendars) | Any `*.libcal.com` calendar page or widget, or a page that embeds one (e.g. Sequoyah Regional Library's Wix events page). The check uses the site's iCal feed (`/ical_subscribe.php?src=p&cid=…`). If one branch's name contains the town's name, only that branch is imported (`&cam=…`); otherwise every branch is. To pick a branch yourself, paste the LibCal address with `?cam=<branch number>`, e.g. `https://seqlib.libcal.com/calendar?cam=8169` for R.T. Jones in Canton |
+| I'm Going Calendar | Pages that embed an I'm Going Calendar widget (`<div id="imgoingcalendar-wrapper" route="/<Hub>/events">`, common on visitor-bureau sites), or the calendar's own `imgoingcalendar.com/<Hub>/events` page. The check reads the hub's public event list (`api.imgoingcalendar.com/api/visitors/<Hub>/events`); events with several sessions a day show once per day |
+| Linked event pages | A list page whose events are only links to their own pages: the check opens up to 12 same-site links below the list's address (a list at `/events/` → pages like `/events/<name>/`, or any `/event/<name>` / `/events/<name>` path) and keeps the ones whose page describes an event in JSON-LD or microdata. Each refresh reads them again |
+| Sitemap of event pages | Script-built sites whose pages are empty without a browser: if the page has no events, the check tries the site's `/sitemap.xml` (or paste a sitemap address directly), takes the addresses of the form `/events/<name>` or `/event/<name>`, and reads each page's JSON-LD, nearest dates first. Addresses ending in a date (`…-2027-01-15`) are sorted by it, and past ones are skipped unread. 20 pages when added, then 12 new ones per refresh; pages already read are remembered, and events stay as long as their page is still listed |
+| LibCal (library calendars) | Any `<name>.libcal.com` calendar page or widget, or a page that embeds one (including Wix "Embed HTML" boxes). The check uses the site's iCal feed (`/ical_subscribe.php?src=p&cid=<calendar>`). If one branch's name contains the town's name, only that branch is imported (`&cam=<branch>`); otherwise every branch is. To pick a branch yourself, paste the LibCal address with `?cam=<branch number>` (the numbers are in the branch filter on the library's LibCal calendar page) |
 
 A source passes only if it yields at least one event that hasn't ended yet and starts within a year (same "ended" rule as the feed). When a refresh later fails, the source is marked **Failing**; after 10 failures in a row it's **Paused**. Upcoming imported events that disappear from the source are removed on the next refresh.
 
@@ -43,11 +43,11 @@ When a page loads fine but has no calendar format the check understands, the res
 
 Some calendars cover several towns (a county library system, a chamber of commerce). On the Sources page pick **＋ New region** in the town list, give it a name and state, and add the source there. Each imported event goes to the town its location names: any town in that state that someone has added to Hometown Happenings, matched as a whole word. Events that name no town stay in the region, which works as a catch-all and shows up in your town list like a town. When anyone adds a new town later, the region's matching events move to it straight away.
 
-Venue names that don't contain a town (e.g. "R.T. Jones Memorial Library" in Canton) can be sent to a town with the **Places** button on the source. That choice is kept per source and applies on every refresh.
+Venue names that don't contain a town (e.g. a branch library named after a person) can be sent to a town with the **Places** button on the source. That choice is kept per source and applies on every refresh.
 
 ### Accounts
 
-Same idea as Rounds, minus end-to-end encryption (happenings are meant to be seen by followers):
+Two ways to sign in. There is no end-to-end encryption, because happenings are meant to be seen by followers:
 
 - **Token**: pick a handle and you get a 128-bit account token. Settings shows it so you can sign in on another device. The Worker only stores a SHA-256 fingerprint of it, so a lost token can't be recovered.
 - **Google**: sign in with Google; first time, you pick a handle.
@@ -81,7 +81,7 @@ Everything is done by clicking through [dash.cloudflare.com](https://dash.cloudf
 | Where (Worker → Settings) | Type | Name | Value | Needed? |
 |---|---|---|---|---|
 | Bindings | D1 database | `DB` | the `hometown-happenings` database | **Required** |
-| Variables and Secrets | Text | `ALLOWED_ORIGINS` | `https://badbox29.github.io` | **Required** |
+| Variables and Secrets | Text | `ALLOWED_ORIGINS` | your site's origin, e.g. `https://<username>.github.io` | **Required** |
 | Variables and Secrets | Text | `ADMIN_HANDLES` | extra admin handles, comma-separated | Optional (the first account is already admin) |
 | Variables and Secrets | Text | `GOOGLE_CLIENT_ID` | your Google OAuth client ID | Optional (Google sign-in) |
 | Bindings | Workers AI | `AI` | — | Optional (AI reading of pages no parser understands) |
@@ -119,9 +119,9 @@ That's all: no API key or secret. The free plan includes 10,000 Workers AI "neur
 
 Worker → **Settings → Variables and Secrets → Add**, type **Text**, one per row of the table above:
 
-- `ALLOWED_ORIGINS`: the site's origin only, no path and no trailing slash. For GitHub Pages that's `https://badbox29.github.io`. Comma-separate extras, e.g. `https://badbox29.github.io,http://localhost:8080` to also test locally.
+- `ALLOWED_ORIGINS`: the site's origin only, no path and no trailing slash. For GitHub Pages that's `https://<username>.github.io`. Comma-separate extras, e.g. `https://<username>.github.io,http://localhost:8080` to also test locally.
 - `ADMIN_HANDLES` (optional): you don't need this. The first account created is the admin automatically. Use it only to make *other* people admins too, e.g. `jamie,pat`. Admins see a **Reports** tab in Settings and can delete anyone's event.
-- `GOOGLE_CLIENT_ID` (optional): create an OAuth client of type **Web application** in [Google Cloud Console](https://console.cloud.google.com/apis/credentials) (or reuse Rounds'), add `https://badbox29.github.io` to **Authorized JavaScript origins**. No redirect URIs.
+- `GOOGLE_CLIENT_ID` (optional): create an OAuth client of type **Web application** in [Google Cloud Console](https://console.cloud.google.com/apis/credentials), and add your site's origin (e.g. `https://<username>.github.io`) to **Authorized JavaScript origins**. No redirect URIs.
 
 **Deploy** after adding them.
 
@@ -136,7 +136,7 @@ Open `https://<your-worker-url>/ping` in a browser. You should see `{"ok":true,"
 ### 7. Publish the site
 
 1. Push this repo to GitHub, then repo **Settings → Pages** → deploy from `main`, root folder.
-2. Open `https://badbox29.github.io/<repo>/`, paste your Worker URL, and create your account. The Worker URL is stored only in that browser; it isn't built into the code.
+2. Open your site (e.g. `https://<username>.github.io/<repo>/`), paste your Worker URL, and create your account. The Worker URL is stored only in that browser; it isn't built into the code.
 
 > **Sign up first, right after deploying.** The first account created becomes the admin, so create yours before sharing the site with anyone.
 
