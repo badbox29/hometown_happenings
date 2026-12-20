@@ -27,7 +27,7 @@
  * it as `Authorization: Bearer …`.
  */
 
-const APP_VERSION           = '0.9.0';
+const APP_VERSION           = '0.9.1';
 const SESSION_TOUCH_MS      = 60 * 60 * 1000;     // update last_seen at most hourly
 const REPORT_HIDE_THRESHOLD = 3;                  // distinct reporters before auto-hide
 const SOURCE_REFRESH_HOURS  = 12;
@@ -1357,6 +1357,7 @@ function detectKind(text, contentType) {
   if (/text\/calendar/.test(contentType) || /^BEGIN:VCALENDAR/i.test(head)) return 'ical';
   if (/(rss|atom)\+xml/.test(contentType) || /^(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*<(rss|feed|rdf:RDF)\b/i.test(head)) return 'rss';
   if (/xml/.test(contentType) && /<(rss|feed)\b/i.test(head)) return 'rss';
+  if (/<urlset\b/i.test(head)) return 'sitemap';
   return 'html';
 }
 
@@ -1515,6 +1516,79 @@ async function eventsFromLinkedPages(text, pageUrl, tz, budget) {
   return { events, tried: links.length };
 }
 
+// ── Sitemaps of event pages ───────────────────────────────────────────────
+// Some event sites are script-built apps: the list page is empty without a
+// browser, but every event has its own pre-rendered page with JSON-LD, and
+// the site's sitemap.xml lists them (e.g. cantonevents.com). The source then
+// keeps the sitemap's address. Each refresh reads only pages it hasn't read
+// yet, nearest dates first (many sites put the date at the end of the
+// address), and keeps the events it already has for pages still listed.
+const SITEMAP_PAGES_CHECK   = 8;
+const SITEMAP_PAGES_ADD     = 20;
+const SITEMAP_PAGES_REFRESH = 12;
+
+function sitemapEventUrls(text, sitemapUrl) {
+  let host; try { host = new URL(sitemapUrl).hostname.replace(/^www\./, ''); } catch { return []; }
+  const today = new Date(now()).toISOString().slice(0, 10);   // UTC date: for US towns, earlier dates are over
+  const out = [];
+  for (const m of String(text).matchAll(/<url>([\s\S]*?)<\/url>/gi)) {
+    const loc = decodeEntities((m[1].match(/<loc>\s*([^<\s]+)\s*<\/loc>/i) || [])[1] || '');
+    let u; try { u = new URL(loc); } catch { continue; }
+    if (u.hostname.replace(/^www\./, '') !== host || !/\/events?\/[^/]+\/?$/i.test(u.pathname)) continue;
+    const date = (u.pathname.match(/(\d{4}-\d{2}-\d{2})\/?$/) || [])[1] || null;
+    if (date && date < today) continue;   // dated in the address and already over
+    out.push({ url: u.toString(), date, lastmod: (m[1].match(/<lastmod>\s*([^<\s]+)/i) || [])[1] || '' });
+  }
+  // Nearest dated pages first, then undated ones, newest changes first.
+  return out.sort((a, b) => a.date && b.date ? a.date.localeCompare(b.date) : a.date ? -1 : b.date ? 1 : b.lastmod.localeCompare(a.lastmod));
+}
+
+const metaContent = (html, name) => decodeEntities((String(html).match(new RegExp(`<meta[^>]+(?:name|property)=["']${name}["'][^>]*content=["']([^"']*)["']`, 'i')) || [])[1] || '').trim();
+
+// known: Map(page url → [saved event rows]) from earlier refreshes.
+// duds: Set of pages already read that had no upcoming event; not read again.
+async function readSitemapEvents(text, sitemapUrl, tz, budget, known, cap, duds = new Set()) {
+  const pages = sitemapEventUrls(text, sitemapUrl);
+  const events = [], newDuds = [];
+  let read = 0, misses = 0, pending = 0;
+  for (const p of pages) {
+    const saved = known?.get(p.url);
+    if (saved) { events.push(...saved); continue; }
+    if (duds.has(p.url)) { newDuds.push(p.url); continue; }
+    if (read >= cap || budget.left <= 2 || (misses >= 4 && !read)) { pending++; continue; }
+    let got; try { got = await fetchText(p.url, budget); } catch { misses++; continue; }
+    const evs = parseHtml(got.text, got.finalUrl, tz);
+    read++;
+    if (!evs.length || evs.every(e => effectiveEnd(e) < now())) { newDuds.push(p.url); if (!evs.length) misses++; continue; }
+    // Pages that only fill in title and date: take the summary from the page's
+    // description, and "· Town, ST." from its start as the place.
+    const desc = metaContent(got.text, 'description') || metaContent(got.text, 'og:description');
+    for (const e of evs) {
+      e.url = p.url;
+      if (!e.description && desc) e.description = desc;
+      if (!e.location) e.location = (desc.match(/·\s*([A-Z][A-Za-z .'-]+,\s*[A-Z]{2})\b/) || [])[1] || null;
+      events.push(e);
+    }
+  }
+  return { events, read, pending, pages: pages.length, duds: newDuds.slice(-1000) };
+}
+async function sitemapDuds(env, sourceId) {
+  try { return new Set(JSON.parse(await aiSetting(env, 'sitemap_duds:' + sourceId) || '[]')); } catch { return new Set(); }
+}
+const saveSitemapDuds = (env, sourceId, duds) => duds ? aiSetting(env, 'sitemap_duds:' + sourceId, JSON.stringify(duds)) : null;
+
+async function knownSitemapEvents(env, sourceId) {
+  const { results } = await env.DB.prepare(
+    `SELECT external_id, title, description, location, url, starts_at, ends_at, all_day FROM events WHERE source_id = ?1 AND url IS NOT NULL`).bind(sourceId).all();
+  const map = new Map();
+  for (const r of results) {
+    const e = { externalId: r.external_id, title: r.title, description: r.description, location: r.location, url: r.url, startsAt: r.starts_at, endsAt: r.ends_at, allDay: !!r.all_day };
+    if (!map.has(r.url)) map.set(r.url, []);
+    map.get(r.url).push(e);
+  }
+  return map;
+}
+
 // Some sites fill the place with the event's own name ("Rink on the River, Rink on the River").
 const junkLocation = e => { const t = String(e.title || '').trim().toLowerCase(); return !!t && String(e.location || '').split(',').every(p => p.trim().toLowerCase() === t); };
 
@@ -1538,7 +1612,7 @@ function usefulEvents(raw) {
  *   { ok, kind, url, message, count, total, past, sample: [...], events }
  * `ok` is true only if at least one upcoming event came out.
  */
-async function checkSource(rawUrl, tz, depth = 0, budget = newBudget(FETCH_BUDGET_REQUEST), town = null) {
+async function checkSource(rawUrl, tz, depth = 0, budget = newBudget(FETCH_BUDGET_REQUEST), town = null, opts = {}) {
   const url = assertFetchable(rawUrl);
   let got;
   try { got = await fetchText(url, budget); }
@@ -1547,6 +1621,19 @@ async function checkSource(rawUrl, tz, depth = 0, budget = newBudget(FETCH_BUDGE
     return { ok: false, url, kind: null, message: msg, count: 0, total: 0, past: 0, sample: [], events: [] };
   }
   const kind = detectKind(got.text, got.contentType);
+  // A sitemap: read the event pages it lists.
+  if (kind === 'sitemap') {
+    const r = await readSitemapEvents(got.text, got.finalUrl, tz, budget, opts.known, opts.pageCap ?? SITEMAP_PAGES_ADD, opts.duds);
+    const { events, total, past } = usefulEvents(r.events);
+    const more = r.pending ? ` ${r.pending} more event page${r.pending === 1 ? '' : 's'} will be read on later refreshes.` : '';
+    return {
+      ok: events.length > 0, url, kind, count: events.length, total, past,
+      message: events.length ? `Sitemap: ${r.pages} event pages listed; read ${r.read} new, ${events.length} upcoming events so far.${more}`
+        : r.pages ? `Sitemap: ${r.pages} event pages listed, but none of the ones read had event details.` : 'This sitemap lists no event pages (addresses like /events/…).',
+      sample: events.slice(0, 5).map(e => ({ title: e.title, startsAt: e.startsAt, allDay: e.allDay, location: e.location })),
+      events, sitemapDuds: r.duds,
+    };
+  }
   // An I'm Going Calendar widget (or its own page): use the hub's event data.
   const igFeed = depth === 0 && kind === 'html' ? imgoingFeed(got.text, got.finalUrl) : null;
   if (igFeed) {
@@ -1609,8 +1696,19 @@ async function checkSource(rawUrl, tz, depth = 0, budget = newBudget(FETCH_BUDGE
       if (r.events.length) { linked = r; const u = usefulEvents(r.events); events.push(...u.events); }
     } catch (e) { console.error('[source] linked pages', e?.message); }
   }
+  // Script-built sites: their sitemap may list pre-rendered event pages.
+  if (!events.length && kind === 'html' && depth === 0 && budget.left > 6) {
+    let sm = null;
+    try { sm = new URL('/sitemap.xml', got.finalUrl).toString(); } catch {}
+    if (sm && sm !== url) {
+      try {
+        const sub = await checkSource(sm, tz, 1, budget, town, { pageCap: opts.pageCap });
+        if (sub.ok) return { ...sub, discoveredFrom: url, message: `The page itself is built by a script, but the site's sitemap lists its event pages, so I used those. ${sub.message}` };
+      } catch {}
+    }
+  }
 
-  const kindName = { ical: 'iCal calendar', rss: 'RSS/Atom feed', json: 'calendar data feed', html: 'web page' }[kind];
+  const kindName = { ical: 'iCal calendar', rss: 'RSS/Atom feed', json: 'calendar data feed', html: 'web page', sitemap: 'sitemap' }[kind];
   let message;
   if (events.length && linked) message = `Web page: read ${linked.events.length} event page${linked.events.length === 1 ? '' : 's'} linked from the list and found ${events.length} upcoming event${events.length === 1 ? '' : 's'}.`;
   else if (events.length) message = `${kindName}: found ${events.length} upcoming event${events.length === 1 ? '' : 's'}.`;
@@ -1974,7 +2072,9 @@ async function refreshSource(env, source, budget = newBudget(FETCH_BUDGET_REQUES
   const tz = await townTz(env, source.town_id);
   const ai = source.kind === 'ai';
   const result = ai ? await aiCheckSource(env, source.url, tz, null, budget, null, source.content_hash)
-                    : await checkSource(source.url, tz, 1, budget);
+                    : source.kind === 'sitemap'
+                      ? await checkSource(source.url, tz, 1, budget, null, { known: await knownSitemapEvents(env, source.id), duds: await sitemapDuds(env, source.id), pageCap: SITEMAP_PAGES_REFRESH })
+                      : await checkSource(source.url, tz, 1, budget);
   const t = now();
   if (ai && (result.unchanged || result.quota)) {
     // Page unchanged (keep its events), or out of AI readings today (try next time; not a failure).
@@ -2000,6 +2100,7 @@ async function refreshSource(env, source, budget = newBudget(FETCH_BUDGET_REQUES
     await importEvents(env, source, result.events, [env.DB.prepare(
       `UPDATE sources SET status = 'ok', last_checked_at = ?2, last_ok_at = ?2, last_count = ?3, last_error = NULL, fail_count = 0, details_blocked_at = ?4, content_hash = ?5 WHERE id = ?1`)
       .bind(source.id, t, result.count, blockedAt, result.contentHash || null)]);
+    await saveSitemapDuds(env, source.id, result.sitemapDuds);
   } else {
     const fails = source.fail_count + 1;
     await env.DB.prepare(
@@ -2025,9 +2126,10 @@ async function handleSources(request, env, path, me) {
     const tz = body.townId ? await townTz(env, String(body.townId)) : validTimezone(body.timezone);
     const budget = newBudget(FETCH_BUDGET_REQUEST);
     const town = body.townId ? await townName(env, String(body.townId)) : null;
-    const { events, ...result } = body.ai ? await aiCheckSource(env, body.url, tz, town, budget) : await checkSource(body.url, tz, 0, budget, town);
+    const { events, ...result } = body.ai ? await aiCheckSource(env, body.url, tz, town, budget) : await checkSource(body.url, tz, 0, budget, town, { pageCap: SITEMAP_PAGES_CHECK });
     // A page that answered but had nothing readable can be offered to the AI reader.
     if (!result.ok && result.kind === 'html' && env.AI) result.aiAvailable = true;
+    delete result.sitemapDuds;
     if (result.ok && result.kind === 'html' && !result.linked) {
       const sample = events.slice(0, DETAIL_FETCHES_CHECK);
       result.details = await enrichFromDetails(sample, result.url, tz, budget, null, DETAIL_FETCHES_CHECK);
@@ -2078,6 +2180,8 @@ async function handleSources(request, env, path, me) {
     const ctx = await regionContext(env, source);
     if (ctx) { publicResult.towns = assignTowns(events, ctx); publicResult.message += townsSummary(publicResult.towns); }
     await importEvents(env, source, events);
+    await saveSitemapDuds(env, source.id, result.sitemapDuds);
+    delete publicResult.sitemapDuds;
     return { result: publicResult, source: { ...sourceOut({ ...source, status: 'ok', last_checked_at: t, last_ok_at: t, last_count: result.count }) } };
   }
 
@@ -2132,12 +2236,13 @@ async function handleSources(request, env, path, me) {
     if (!s) fail(404, 'No such source');
     if (r[2] && m === 'POST') {
       await rateLimit(env, 'source', me.id);
-      const { events, ...result } = await refreshSource(env, s);
+      const { events, sitemapDuds, ...result } = await refreshSource(env, s);
       return { result };
     }
     if (!r[2] && m === 'DELETE') {
       // Imported events go with it (ON DELETE CASCADE).
-      await env.DB.prepare('DELETE FROM sources WHERE id = ?1').bind(s.id).run();
+      await env.DB.batch([env.DB.prepare('DELETE FROM sources WHERE id = ?1').bind(s.id),
+        env.DB.prepare('DELETE FROM meta WHERE key = ?1').bind('sitemap_duds:' + s.id)]);
       return { ok: true };
     }
   }
